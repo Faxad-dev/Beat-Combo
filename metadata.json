@@ -1,0 +1,6 @@
+{
+  "name": "SyncBeat",
+  "description": "Synchronized multi-phone party speaker system powered by WebSockets and Web Audio API scheduling.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
