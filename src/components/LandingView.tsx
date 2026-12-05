@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { Bookmark, Cloud, Disc3, LogIn, LogOut, Radio, Smartphone, Trash2, Wifi } from 'lucide-react';
 import { useFirebaseAuth } from '../contexts/FirebaseAuthContext.tsx';
 import type { SyncBeatError } from '../hooks/useSyncBeatRoom.ts';
@@ -64,6 +64,7 @@ export const LandingView: React.FC<LandingViewProps> = ({
   });
   const [roomCode, setRoomCode] = useState(initialRoomCode);
   const [metaCheck, setMetaCheck] = useState<RoomMetaCheck>({ checking: false });
+  const prefilledFromCloudRef = useRef(false);
 
   useEffect(() => {
     if (initialRoomCode) {
@@ -73,7 +74,8 @@ export const LandingView: React.FC<LandingViewProps> = ({
   }, [initialRoomCode]);
 
   useEffect(() => {
-    if (profile?.displayName && !displayName.trim()) {
+    if (!prefilledFromCloudRef.current && profile?.displayName && !displayName.trim()) {
+      prefilledFromCloudRef.current = true;
       setDisplayName(profile.displayName);
     }
   }, [profile?.displayName, displayName]);

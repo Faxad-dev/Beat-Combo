@@ -394,8 +394,20 @@ export function useSyncBeatRoom() {
         setConnectionState('idle');
         return;
       }
-      setConnectionState('reconnecting');
       const attempt = reconnectAttemptRef.current++;
+      // If we haven't entered a room yet and /ws fails repeatedly, stop silently spinning and show a clear error
+      if (!roomRef.current && attempt >= 1) {
+        intentLeaveRef.current = true;
+        sessionRef.current = null;
+        setConnectionState('idle');
+        setError({
+          code: 'WS_UNAVAILABLE',
+          message:
+            'Could not connect to the SyncBeat WebSocket server (/ws). Ensure the Node server (server.ts) is running — static-only hosts like Vercel cannot run WebSockets or file uploads.',
+        });
+        return;
+      }
+      setConnectionState('reconnecting');
       const delayMs = Math.min(10_000, 600 * Math.pow(2, attempt)) + Math.random() * 350;
       if (reconnectTimerRef.current) clearTimeout(reconnectTimerRef.current);
       reconnectTimerRef.current = setTimeout(() => {
@@ -409,6 +421,7 @@ export function useSyncBeatRoom() {
   const createRoom = useCallback(
     (displayName: string) => {
       intentLeaveRef.current = false;
+      reconnectAttemptRef.current = 0;
       lastRoomSeqRef.current = -1;
       setError(null);
       setAudioGateDismissed(false);
@@ -429,6 +442,7 @@ export function useSyncBeatRoom() {
   const joinRoom = useCallback(
     (code: string, displayName: string) => {
       intentLeaveRef.current = false;
+      reconnectAttemptRef.current = 0;
       lastRoomSeqRef.current = -1;
       setError(null);
       setAudioGateDismissed(false);
