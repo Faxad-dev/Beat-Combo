@@ -20,7 +20,21 @@ import {
 } from './server/sanitize.ts';
 import type { ClientMessage, GuestStatus } from './src/shared/protocol.ts';
 
-const PORT = Number(process.env.PORT) || 3000;
+function resolvePort(): number {
+  const argv = process.argv.slice(2);
+  for (let i = 0; i < argv.length; i++) {
+    if (argv[i] === '--port' && argv[i + 1]) {
+      const p = Number(argv[i + 1]);
+      if (Number.isFinite(p) && p > 0) return p;
+    } else if (argv[i].startsWith('--port=')) {
+      const p = Number(argv[i].split('=')[1]);
+      if (Number.isFinite(p) && p > 0) return p;
+    }
+  }
+  return Number(process.env.PORT) || 3000;
+}
+
+const PORT = resolvePort();
 const MAX_FILE_SIZE_MB = Math.min(150, Math.max(5, Number(process.env.MAX_FILE_SIZE_MB) || 30));
 const MAX_GUESTS_PER_ROOM = Math.min(100, Math.max(2, Number(process.env.MAX_GUESTS_PER_ROOM) || 20));
 const MODE = process.env.SYNCBEAT_MODE === 'cloud' ? 'cloud' : 'local';
@@ -563,18 +577,20 @@ function getLanAddresses(): string[] {
 }
 
 async function startServer() {
-  if (!IS_PROD) {
+  const distDir = path.resolve(process.cwd(), 'dist');
+  const useProdStatic = IS_PROD && fs.existsSync(path.join(distDir, 'index.html'));
+
+  if (!useProdStatic) {
     const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
       server: {
         middlewareMode: true,
-        hmr: false,
+        hmr: process.env.DISABLE_HMR === 'true' ? false : { server: httpServer, path: '/vite-hmr' },
       },
       appType: 'spa',
     });
     app.use(vite.middlewares);
   } else {
-    const distDir = path.resolve(process.cwd(), 'dist');
     app.use(express.static(distDir));
     app.get('/{*splat}', (_req, res) => {
       res.sendFile(path.join(distDir, 'index.html'));

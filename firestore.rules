@@ -1,0 +1,371 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // Global safety net: default-deny catch-all
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // =========================================================================
+    // Hardened Global Primitives
+    // =========================================================================
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isEmailVerified() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isOwner(userId) {
+      return isSignedIn() && request.auth.uid == userId;
+    }
+
+    function hasActiveUserParent(userId) {
+      return exists(/databases/$(database)/documents/users/$(userId)) &&
+        get(/databases/$(database)/documents/users/$(userId)).data.ownerId == request.auth.uid;
+    }
+
+    // =========================================================================
+    // Validation Blueprints (exact sync with firebase-blueprint.json)
+    // =========================================================================
+    function isValidUserProfile(data) {
+      return data.keys().hasAll([
+          'ownerId',
+          'displayName',
+          'manualOffsetMs',
+          'defaultVolume',
+          'preferredPartyMode',
+          'createdAt',
+          'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'ownerId',
+          'displayName',
+          'manualOffsetMs',
+          'defaultVolume',
+          'preferredPartyMode',
+          'createdAt',
+          'updatedAt'
+        ]) &&
+        data.ownerId is string &&
+        data.ownerId == request.auth.uid &&
+        data.ownerId.size() >= 1 &&
+        data.ownerId.size() <= 128 &&
+        data.ownerId.matches('^[a-zA-Z0-9_\\-]+$') &&
+        data.displayName is string &&
+        data.displayName.size() >= 1 &&
+        data.displayName.size() <= 24 &&
+        data.displayName.matches('^[^\\n\\r]{1,24}$') &&
+        (data.manualOffsetMs is int || data.manualOffsetMs is float) &&
+        data.manualOffsetMs >= -500 &&
+        data.manualOffsetMs <= 500 &&
+        (data.defaultVolume is int || data.defaultVolume is float) &&
+        data.defaultVolume >= 0 &&
+        data.defaultVolume <= 1 &&
+        data.preferredPartyMode is bool &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidUserPrivateInfo(data) {
+      return data.keys().hasAll(['ownerId', 'email', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['ownerId', 'email', 'createdAt', 'updatedAt']) &&
+        data.ownerId is string &&
+        data.ownerId == request.auth.uid &&
+        data.ownerId.size() >= 1 &&
+        data.ownerId.size() <= 128 &&
+        data.ownerId.matches('^[a-zA-Z0-9_\\-]+$') &&
+        data.email is string &&
+        data.email.size() >= 3 &&
+        data.email.size() <= 254 &&
+        data.email.matches('^[^\\s@]+@[^\\s@]+\\.[^\\s@]+$') &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidSavedRoomPreset(data) {
+      return data.keys().hasAll([
+          'ownerId',
+          'roomCode',
+          'label',
+          'lastRole',
+          'guestsCanControlPlayback',
+          'guestsCanAddSongs',
+          'partyMode',
+          'repeatMode',
+          'createdAt',
+          'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'ownerId',
+          'roomCode',
+          'label',
+          'lastRole',
+          'guestsCanControlPlayback',
+          'guestsCanAddSongs',
+          'partyMode',
+          'repeatMode',
+          'createdAt',
+          'updatedAt'
+        ]) &&
+        data.ownerId is string &&
+        data.ownerId == request.auth.uid &&
+        data.ownerId.size() >= 1 &&
+        data.ownerId.size() <= 128 &&
+        data.ownerId.matches('^[a-zA-Z0-9_\\-]+$') &&
+        data.roomCode is string &&
+        data.roomCode.size() == 6 &&
+        data.roomCode.matches('^[A-Z0-9]{6}$') &&
+        data.label is string &&
+        data.label.size() >= 1 &&
+        data.label.size() <= 48 &&
+        data.label.matches('^[^\\n\\r]{1,48}$') &&
+        data.lastRole is string &&
+        data.lastRole.size() >= 4 &&
+        data.lastRole.size() <= 5 &&
+        data.lastRole.matches('^(host|guest)$') &&
+        data.guestsCanControlPlayback is bool &&
+        data.guestsCanAddSongs is bool &&
+        data.partyMode is bool &&
+        data.repeatMode is string &&
+        data.repeatMode.size() >= 2 &&
+        data.repeatMode.size() <= 3 &&
+        data.repeatMode.matches('^(off|one|all)$') &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidSavedTrackMeta(data) {
+      return data.keys().hasAll([
+          'ownerId',
+          'title',
+          'artist',
+          'album',
+          'durationSec',
+          'roomCode',
+          'hasLyrics',
+          'createdAt',
+          'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'ownerId',
+          'title',
+          'artist',
+          'album',
+          'durationSec',
+          'roomCode',
+          'hasLyrics',
+          'createdAt',
+          'updatedAt'
+        ]) &&
+        data.ownerId is string &&
+        data.ownerId == request.auth.uid &&
+        data.ownerId.size() >= 1 &&
+        data.ownerId.size() <= 128 &&
+        data.ownerId.matches('^[a-zA-Z0-9_\\-]+$') &&
+        data.title is string &&
+        data.title.size() >= 1 &&
+        data.title.size() <= 120 &&
+        data.title.matches('^[^\\n\\r]{1,120}$') &&
+        data.artist is string &&
+        data.artist.size() >= 1 &&
+        data.artist.size() <= 80 &&
+        data.artist.matches('^[^\\n\\r]{1,80}$') &&
+        data.album is string &&
+        data.album.size() <= 80 &&
+        data.album.matches('^[^\\n\\r]{0,80}$') &&
+        (data.durationSec is int || data.durationSec is float) &&
+        data.durationSec >= 0 &&
+        data.durationSec <= 7200 &&
+        data.roomCode is string &&
+        data.roomCode.size() == 6 &&
+        data.roomCode.matches('^[A-Z0-9]{6}$') &&
+        data.hasLyrics is bool &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    // =========================================================================
+    // Collections & Master-Gate Subcollections
+    // =========================================================================
+    match /users/{userId} {
+      allow get: if isOwner(userId) && isEmailVerified() && isValidId(userId);
+      allow list: if false;
+
+      allow create: if isOwner(userId) &&
+        isEmailVerified() &&
+        isValidId(userId) &&
+        isValidUserProfile(incoming()) &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+
+      allow update: if isOwner(userId) &&
+        isEmailVerified() &&
+        isValidId(userId) &&
+        isValidUserProfile(incoming()) &&
+        incoming().ownerId == existing().ownerId &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        (
+          // Action: Update display name or playback/calibration preferences
+          incoming().diff(existing()).affectedKeys().hasOnly([
+            'displayName',
+            'manualOffsetMs',
+            'defaultVolume',
+            'preferredPartyMode',
+            'updatedAt'
+          ])
+        );
+
+      allow delete: if isOwner(userId) && isEmailVerified() && isValidId(userId);
+
+      // Isolated PII subcollection (/users/{userId}/private/info)
+      match /private/{privateDocId} {
+        allow get: if isOwner(userId) &&
+          isEmailVerified() &&
+          isValidId(userId) &&
+          isValidId(privateDocId) &&
+          privateDocId == 'info' &&
+          hasActiveUserParent(userId);
+        allow list: if false;
+
+        allow create: if isOwner(userId) &&
+          isEmailVerified() &&
+          isValidId(userId) &&
+          isValidId(privateDocId) &&
+          privateDocId == 'info' &&
+          isValidUserPrivateInfo(incoming()) &&
+          incoming().createdAt == request.time &&
+          incoming().updatedAt == request.time &&
+          hasActiveUserParent(userId);
+
+        allow update: if isOwner(userId) &&
+          isEmailVerified() &&
+          isValidId(userId) &&
+          isValidId(privateDocId) &&
+          privateDocId == 'info' &&
+          isValidUserPrivateInfo(incoming()) &&
+          incoming().ownerId == existing().ownerId &&
+          incoming().createdAt == existing().createdAt &&
+          incoming().updatedAt == request.time &&
+          incoming().diff(existing()).affectedKeys().hasOnly(['email', 'updatedAt']) &&
+          hasActiveUserParent(userId);
+
+        allow delete: if isOwner(userId) &&
+          isEmailVerified() &&
+          isValidId(userId) &&
+          isValidId(privateDocId) &&
+          privateDocId == 'info' &&
+          hasActiveUserParent(userId);
+      }
+
+      // Saved room presets & party bookmarks (/users/{userId}/savedRooms/{roomPresetId})
+      match /savedRooms/{roomPresetId} {
+        allow get: if isOwner(userId) &&
+          isEmailVerified() &&
+          isValidId(userId) &&
+          isValidId(roomPresetId) &&
+          hasActiveUserParent(userId);
+        allow list: if isOwner(userId) &&
+          isEmailVerified() &&
+          existing().ownerId == request.auth.uid;
+
+        allow create: if isOwner(userId) &&
+          isEmailVerified() &&
+          isValidId(userId) &&
+          isValidId(roomPresetId) &&
+          isValidSavedRoomPreset(incoming()) &&
+          incoming().createdAt == request.time &&
+          incoming().updatedAt == request.time &&
+          hasActiveUserParent(userId);
+
+        allow update: if isOwner(userId) &&
+          isEmailVerified() &&
+          isValidId(userId) &&
+          isValidId(roomPresetId) &&
+          isValidSavedRoomPreset(incoming()) &&
+          incoming().ownerId == existing().ownerId &&
+          incoming().createdAt == existing().createdAt &&
+          incoming().updatedAt == request.time &&
+          incoming().diff(existing()).affectedKeys().hasOnly([
+            'roomCode',
+            'label',
+            'lastRole',
+            'guestsCanControlPlayback',
+            'guestsCanAddSongs',
+            'partyMode',
+            'repeatMode',
+            'updatedAt'
+          ]) &&
+          hasActiveUserParent(userId);
+
+        allow delete: if isOwner(userId) &&
+          isEmailVerified() &&
+          isValidId(userId) &&
+          isValidId(roomPresetId) &&
+          hasActiveUserParent(userId);
+      }
+
+      // Saved track metadata log (/users/{userId}/savedTracks/{trackMetaId})
+      match /savedTracks/{trackMetaId} {
+        allow get: if isOwner(userId) &&
+          isEmailVerified() &&
+          isValidId(userId) &&
+          isValidId(trackMetaId) &&
+          hasActiveUserParent(userId);
+        allow list: if isOwner(userId) &&
+          isEmailVerified() &&
+          existing().ownerId == request.auth.uid;
+
+        allow create: if isOwner(userId) &&
+          isEmailVerified() &&
+          isValidId(userId) &&
+          isValidId(trackMetaId) &&
+          isValidSavedTrackMeta(incoming()) &&
+          incoming().createdAt == request.time &&
+          incoming().updatedAt == request.time &&
+          hasActiveUserParent(userId);
+
+        allow update: if isOwner(userId) &&
+          isEmailVerified() &&
+          isValidId(userId) &&
+          isValidId(trackMetaId) &&
+          isValidSavedTrackMeta(incoming()) &&
+          incoming().ownerId == existing().ownerId &&
+          incoming().createdAt == existing().createdAt &&
+          incoming().updatedAt == request.time &&
+          incoming().diff(existing()).affectedKeys().hasOnly([
+            'title',
+            'artist',
+            'album',
+            'durationSec',
+            'roomCode',
+            'hasLyrics',
+            'updatedAt'
+          ]) &&
+          hasActiveUserParent(userId);
+
+        allow delete: if isOwner(userId) &&
+          isEmailVerified() &&
+          isValidId(userId) &&
+          isValidId(trackMetaId) &&
+          hasActiveUserParent(userId);
+      }
+    }
+  }
+}

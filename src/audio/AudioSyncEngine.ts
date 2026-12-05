@@ -150,10 +150,13 @@ export class AudioSyncEngine {
 
   /** Must be called directly inside a user tap/click handler (required by iOS Safari) */
   async unlock(): Promise<boolean> {
-    const ctx = this.ensureContext();
     try {
+      const ctx = this.ensureContext();
       if (ctx.state === 'suspended') {
-        await ctx.resume();
+        await Promise.race([
+          ctx.resume(),
+          new Promise<void>((resolve) => setTimeout(resolve, 650)),
+        ]);
       }
       // Play a 1-sample silent buffer to permanently unlock hardware output on iOS Safari
       const silent = ctx.createBuffer(1, 1, ctx.sampleRate);
@@ -257,7 +260,8 @@ export class AudioSyncEngine {
         typeof ts.contextTime === 'number' &&
         typeof ts.performanceTime === 'number' &&
         ts.performanceTime > 0 &&
-        ts.contextTime > 0
+        ts.contextTime > 0 &&
+        Math.abs(ts.performanceTime - nowPerf) < 5000
       ) {
         const deltaSec = (targetPerfMs - ts.performanceTime) / 1000;
         return ts.contextTime + deltaSec;
@@ -291,6 +295,30 @@ export class AudioSyncEngine {
 
   hasDecodedTrack(trackId: string): boolean {
     return this.buffers.has(trackId);
+  }
+
+  getTrackDurationSec(trackId: string): number {
+    return this.buffers.get(trackId)?.buffer.duration || 0;
+  }
+
+  markLobbyReady(): void {
+    if (this.latestTelemetry.status === 'connecting') {
+      this.emitTelemetry({ status: 'ready', downloadProgress: 100, errorMessage: undefined });
+    }
+  }
+
+  resetSession(): void {
+    this.stopActiveSource(0);
+    this.playbackActive = false;
+    this.lastAppliedSeq = -1;
+    this.currentPlayback = {
+      status: 'stopped',
+      trackId: null,
+      serverStartTime: 0,
+      positionSec: 0,
+      commandSeq: 0,
+    };
+    this.setCalibrationBeep(false, 120, 0);
   }
 
   async ensureTrackLoaded(track: TrackMetadata, backgroundPreload = false): Promise<AudioBuffer> {
@@ -360,7 +388,16 @@ export class AudioSyncEngine {
         }
 
         const ctx = this.ensureContext();
-        const decoded = await ctx.decodeAudioData(arrayBuffer.slice(0));
+        const decoded = await new Promise<AudioBuffer>((resolve, reject) => {
+          const maybePromise = ctx.decodeAudioData(
+            arrayBuffer.slice(0),
+            (buf) => resolve(buf),
+            (err) => reject(err || new Error('Failed to decode audio'))
+          );
+          if (maybePromise && typeof maybePromise.then === 'function') {
+            maybePromise.then(resolve, reject);
+          }
+        });
 
         // Evict oldest buffers if cache exceeds 2 tracks to protect low-memory phones
         if (this.buffers.size >= 2) {
@@ -411,6 +448,19 @@ export class AudioSyncEngine {
     if (playback.commandSeq < this.lastAppliedSeq) {
       return; // drop out-of-order stale command
     }
+
+    const isSameSeq = playback.commandSeq === this.lastAppliedSeq;
+    const isAlreadyPlayingSameTrack =
+      this.playbackActive &&
+      this.activeSource !== null &&
+      playback.status === 'playing' &&
+      this.currentPlayback.trackId === playback.trackId;
+
+    // Ignore redundant room:state broadcasts if this commandSeq was already applied
+    if (isSameSeq && (playback.status !== 'playing' || isAlreadyPlayingSameTrack)) {
+      return;
+    }
+
     this.lastAppliedSeq = playback.commandSeq;
     this.currentPlayback = { ...playback };
 
@@ -431,6 +481,11 @@ export class AudioSyncEngine {
       } catch {
         return;
       }
+    }
+
+    // Re-check in case a newer command superseded while downloading/decoding
+    if (playback.commandSeq < this.lastAppliedSeq) {
+      return;
     }
 
     await this.schedulePlayback(playback, false);

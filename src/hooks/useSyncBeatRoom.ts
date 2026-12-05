@@ -34,6 +34,7 @@ export function useSyncBeatRoom() {
   const [toast, setToast] = useState<string | null>(null);
 
   const [audioUnlocked, setAudioUnlocked] = useState(false);
+  const [audioGateDismissed, setAudioGateDismissed] = useState(false);
   const [manualOffsetMs, setManualOffsetMs] = useState(0);
   const [volume, setVolumeState] = useState(0.9);
   const [muted, setMutedState] = useState(false);
@@ -147,6 +148,7 @@ export function useSyncBeatRoom() {
   }
 
   useEffect(() => {
+    intentLeaveRef.current = false;
     const engine = engineRef.current!;
     setManualOffsetMs(engine.getManualOffsetMs());
     setVolumeState(engine.getVolume());
@@ -160,7 +162,9 @@ export function useSyncBeatRoom() {
         wsRef.current.close(1000, 'Unmount');
       }
       engine.dispose();
+      engineRef.current = null;
       wakeLockRef.current?.dispose();
+      wakeLockRef.current = null;
     };
   }, []);
 
@@ -180,12 +184,16 @@ export function useSyncBeatRoom() {
       const activeTrack =
         snapshot.queue.find((t) => t.id === pb.trackId) || snapshot.queue[0] || undefined;
 
-      if (activeTrack) {
-        try {
-          await engine.ensureTrackLoaded(activeTrack, false);
-        } catch {
-          return;
-        }
+      if (!activeTrack) {
+        engine.markLobbyReady();
+        await engine.applyPlaybackState(pb, undefined);
+        return;
+      }
+
+      try {
+        await engine.ensureTrackLoaded(activeTrack, false);
+      } catch {
+        return;
       }
 
       if (pb.trackId) {
@@ -195,7 +203,7 @@ export function useSyncBeatRoom() {
       }
 
       // Background preload the next track in queue for gapless transitions
-      if (activeTrack && snapshot.queue.length > 1) {
+      if (snapshot.queue.length > 1) {
         const idx = snapshot.queue.findIndex((t) => t.id === activeTrack.id);
         const nextIdx = (idx + 1) % snapshot.queue.length;
         const nextTrack = snapshot.queue[nextIdx];
@@ -240,19 +248,14 @@ export function useSyncBeatRoom() {
       if (msg.type === 'room:kicked' || msg.type === 'room:closed') {
         intentLeaveRef.current = true;
         if (bgSyncIntervalRef.current) clearInterval(bgSyncIntervalRef.current);
-        void engineRef.current?.applyPlaybackState({
-          status: 'stopped',
-          trackId: null,
-          serverStartTime: Date.now(),
-          positionSec: 0,
-          commandSeq: 999_999,
-        });
+        engineRef.current?.resetSession();
         setError({
           code: msg.type === 'room:kicked' ? 'KICKED' : 'ROOM_CLOSED',
           message: msg.reason,
         });
         setRoom(null);
         setClientId(null);
+        setAudioGateDismissed(false);
         setConnectionState('idle');
         return;
       }
@@ -293,12 +296,19 @@ export function useSyncBeatRoom() {
       if (msg.type === 'room:state') {
         if (msg.seq < lastRoomSeqRef.current) return;
         lastRoomSeqRef.current = msg.seq;
+
+        const prevTrackId = roomRef.current?.playback.trackId;
+        const prevCmdSeq = roomRef.current?.playback.commandSeq ?? -1;
+        const nextTrackId = msg.room.playback.trackId;
+        const nextCmdSeq = msg.room.playback.commandSeq;
+
         setRoom(msg.room);
 
-        // If playback track changed or room just loaded a track, prepare buffer
-        const prevTrackId = roomRef.current?.playback.trackId;
-        const nextTrackId = msg.room.playback.trackId;
-        if (prevTrackId !== nextTrackId || msg.room.playback.status === 'playing') {
+        if (
+          prevTrackId !== nextTrackId ||
+          nextCmdSeq > prevCmdSeq ||
+          (nextTrackId && !engineRef.current?.hasDecodedTrack(nextTrackId))
+        ) {
           void syncTracksAndPlayback(msg.room);
         } else if (msg.room.queue.length > 0 && engineRef.current?.isUnlocked()) {
           // Ensure first track or newly added next track preloads
@@ -397,13 +407,16 @@ export function useSyncBeatRoom() {
   }, [handleServerMessage, pushStatusUpdate, runClockSyncBurst, sendRaw]);
 
   const createRoom = useCallback(
-    async (displayName: string) => {
+    (displayName: string) => {
       intentLeaveRef.current = false;
+      lastRoomSeqRef.current = -1;
       setError(null);
+      setAudioGateDismissed(false);
       setConnectionState('connecting');
       clockRef.current?.reset();
-      // Unlock audio directly inside Create button click gesture
-      await engineRef.current?.unlock();
+      engineRef.current?.resetSession();
+      // Trigger AudioContext unlock synchronously inside user click without blocking WS open
+      void engineRef.current?.unlock();
       sessionRef.current = {
         mode: 'create',
         displayName: displayName.trim() || 'Host',
@@ -414,9 +427,11 @@ export function useSyncBeatRoom() {
   );
 
   const joinRoom = useCallback(
-    async (code: string, displayName: string) => {
+    (code: string, displayName: string) => {
       intentLeaveRef.current = false;
+      lastRoomSeqRef.current = -1;
       setError(null);
+      setAudioGateDismissed(false);
       const cleanCode = code.toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 6);
       if (cleanCode.length !== 6) {
         setError({ code: 'BAD_CODE', message: 'Enter a valid 6-character room code.' });
@@ -424,6 +439,8 @@ export function useSyncBeatRoom() {
       }
       setConnectionState('connecting');
       clockRef.current?.reset();
+      engineRef.current?.resetSession();
+      void engineRef.current?.unlock();
       sessionRef.current = {
         mode: 'join',
         code: cleanCode,
@@ -438,14 +455,7 @@ export function useSyncBeatRoom() {
     intentLeaveRef.current = true;
     if (reconnectTimerRef.current) clearTimeout(reconnectTimerRef.current);
     if (bgSyncIntervalRef.current) clearInterval(bgSyncIntervalRef.current);
-    void engineRef.current?.applyPlaybackState({
-      status: 'stopped',
-      trackId: null,
-      serverStartTime: Date.now(),
-      positionSec: 0,
-      commandSeq: 999_999,
-    });
-    engineRef.current?.setCalibrationBeep(false, 120, 0);
+    engineRef.current?.resetSession();
     if (wsRef.current) {
       wsRef.current.close(1000, 'Left room');
       wsRef.current = null;
@@ -453,6 +463,7 @@ export function useSyncBeatRoom() {
     sessionRef.current = null;
     setRoom(null);
     setClientId(null);
+    setAudioGateDismissed(false);
     setConnectionState('idle');
     void wakeLockRef.current?.setEnabled(false);
     setWakeLockActive(false);
@@ -468,6 +479,7 @@ export function useSyncBeatRoom() {
     const ok = await engineRef.current?.unlock();
     if (ok) {
       setAudioUnlocked(true);
+      setAudioGateDismissed(true);
       pushStatusUpdate();
       if (roomRef.current) {
         void syncTracksAndPlayback(roomRef.current);
@@ -475,6 +487,10 @@ export function useSyncBeatRoom() {
     }
     return Boolean(ok);
   }, [pushStatusUpdate, syncTracksAndPlayback]);
+
+  const dismissAudioGate = useCallback(() => {
+    setAudioGateDismissed(true);
+  }, []);
 
   // Keep Wake Lock synced with playback state
   useEffect(() => {
@@ -691,6 +707,7 @@ export function useSyncBeatRoom() {
     error,
     toast,
     audioUnlocked,
+    audioGateDismissed,
     manualOffsetMs,
     volume,
     muted,
@@ -706,6 +723,7 @@ export function useSyncBeatRoom() {
     joinRoom,
     leaveRoom,
     unlockAudio,
+    dismissAudioGate,
     sendPlayback,
     uploadTrack,
     attachLrcToTrack,

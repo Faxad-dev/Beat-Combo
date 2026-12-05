@@ -1,0 +1,256 @@
+{
+  "entities": {
+    "UserProfile": {
+      "title": "UserProfile",
+      "description": "Publicly non-PII SyncBeat user calibration preferences and default room settings scoped strictly to the authenticated owner.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "description": "Firebase Auth UID of the owning user.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "displayName": {
+          "type": "string",
+          "description": "Preferred SyncBeat room display name.",
+          "minLength": 1,
+          "maxLength": 24,
+          "pattern": "^[^\\n\\r]{1,24}$"
+        },
+        "manualOffsetMs": {
+          "type": "number",
+          "description": "Saved Bluetooth/speaker latency calibration offset in milliseconds (-500 to 500)."
+        },
+        "defaultVolume": {
+          "type": "number",
+          "description": "Saved default playback gain (0.0 to 1.0)."
+        },
+        "preferredPartyMode": {
+          "type": "boolean",
+          "description": "Whether the user prefers fullscreen Party Mode visuals by default."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when the profile was created."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when the profile was last updated."
+        }
+      },
+      "required": [
+        "ownerId",
+        "displayName",
+        "manualOffsetMs",
+        "defaultVolume",
+        "preferredPartyMode",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "UserPrivateInfo": {
+      "title": "UserPrivateInfo",
+      "description": "Isolated PII record containing the authenticated user's verified email address.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "description": "Firebase Auth UID of the owning user.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "email": {
+          "type": "string",
+          "format": "email",
+          "description": "Verified account email address isolated from general profile documents.",
+          "minLength": 3,
+          "maxLength": 254,
+          "pattern": "^[^\\s@]+@[^\\s@]+\\.[^\\s@]+$"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when the private PII record was created."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when the private PII record was last updated."
+        }
+      },
+      "required": ["ownerId", "email", "createdAt", "updatedAt"]
+    },
+    "SavedRoomPreset": {
+      "title": "SavedRoomPreset",
+      "description": "Saved party room bookmark or configuration preset owned by a user.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "description": "Firebase Auth UID of the owning user.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "roomCode": {
+          "type": "string",
+          "description": "6-character uppercase alphanumeric SyncBeat room code.",
+          "minLength": 6,
+          "maxLength": 6,
+          "pattern": "^[A-Z0-9]{6}$"
+        },
+        "label": {
+          "type": "string",
+          "description": "Human-friendly preset or session label.",
+          "minLength": 1,
+          "maxLength": 48,
+          "pattern": "^[^\\n\\r]{1,48}$"
+        },
+        "lastRole": {
+          "type": "string",
+          "enum": ["host", "guest"],
+          "description": "Role held during the saved session.",
+          "minLength": 4,
+          "maxLength": 5,
+          "pattern": "^(host|guest)$"
+        },
+        "guestsCanControlPlayback": {
+          "type": "boolean",
+          "description": "Saved playback control permission setting."
+        },
+        "guestsCanAddSongs": {
+          "type": "boolean",
+          "description": "Saved queue upload permission setting."
+        },
+        "partyMode": {
+          "type": "boolean",
+          "description": "Saved Party Mode visual toggle."
+        },
+        "repeatMode": {
+          "type": "string",
+          "enum": ["off", "one", "all"],
+          "description": "Saved repeat mode.",
+          "minLength": 2,
+          "maxLength": 3,
+          "pattern": "^(off|one|all)$"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when the room preset was saved."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when the room preset was last updated."
+        }
+      },
+      "required": [
+        "ownerId",
+        "roomCode",
+        "label",
+        "lastRole",
+        "guestsCanControlPlayback",
+        "guestsCanAddSongs",
+        "partyMode",
+        "repeatMode",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "SavedTrackMeta": {
+      "title": "SavedTrackMeta",
+      "description": "Compact metadata entry for a favorite or recently played SyncBeat audio track (no binary or base64 audio payloads).",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "description": "Firebase Auth UID of the owning user.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "title": {
+          "type": "string",
+          "description": "Track title extracted from ID3 tags or filename.",
+          "minLength": 1,
+          "maxLength": 120,
+          "pattern": "^[^\\n\\r]{1,120}$"
+        },
+        "artist": {
+          "type": "string",
+          "description": "Track artist metadata.",
+          "minLength": 1,
+          "maxLength": 80,
+          "pattern": "^[^\\n\\r]{1,80}$"
+        },
+        "album": {
+          "type": "string",
+          "description": "Track album metadata.",
+          "minLength": 0,
+          "maxLength": 80,
+          "pattern": "^[^\\n\\r]{0,80}$"
+        },
+        "durationSec": {
+          "type": "number",
+          "description": "Duration of the track in seconds (0 to 7200)."
+        },
+        "roomCode": {
+          "type": "string",
+          "description": "6-character room code where the track was played.",
+          "minLength": 6,
+          "maxLength": 6,
+          "pattern": "^[A-Z0-9]{6}$"
+        },
+        "hasLyrics": {
+          "type": "boolean",
+          "description": "Whether synced .lrc lyrics were attached."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when the track entry was saved."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when the track entry was last updated."
+        }
+      },
+      "required": [
+        "ownerId",
+        "title",
+        "artist",
+        "album",
+        "durationSec",
+        "roomCode",
+        "hasLyrics",
+        "createdAt",
+        "updatedAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserProfile" },
+      "description": "Per-user SyncBeat preferences and saved speaker calibration offset (no PII)."
+    },
+    "/users/{userId}/private/{privateDocId}": {
+      "schema": { "$ref": "#/entities/UserPrivateInfo" },
+      "description": "Strictly owner-only PII subcollection (e.g., doc 'info' containing verified email)."
+    },
+    "/users/{userId}/savedRooms/{roomPresetId}": {
+      "schema": { "$ref": "#/entities/SavedRoomPreset" },
+      "description": "Subcollection of room bookmarks and host presets owned by the user."
+    },
+    "/users/{userId}/savedTracks/{trackMetaId}": {
+      "schema": { "$ref": "#/entities/SavedTrackMeta" },
+      "description": "Subcollection of saved track metadata and session logs owned by the user."
+    }
+  }
+}

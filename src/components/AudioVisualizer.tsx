@@ -46,27 +46,27 @@ export const AudioVisualizer: React.FC<AudioVisualizerProps> = ({
         const gap = 4;
         const barW = Math.max(2, (w - gap * (barCount - 1)) / barCount);
         const grad = ctx.createLinearGradient(0, h, 0, 0);
-        grad.addColorStop(0, '#22d3ee');
-        grad.addColorStop(0.6, '#38bdf8');
-        grad.addColorStop(1, '#fb7185');
+        grad.addColorStop(0, '#1a1a1a');
+        grad.addColorStop(0.7, '#1a1a1a');
+        grad.addColorStop(1, '#d44d44');
         ctx.fillStyle = grad;
 
         for (let i = 0; i < barCount; i++) {
           const bin = Math.min(freq.length - 1, Math.floor((i / barCount) * (freq.length * 0.72)));
-          const val = isPlaying ? freq[bin] / 255 : 0.06;
-          const barH = Math.max(4, val * (h - 6));
+          const val = isPlaying ? freq[bin] / 255 : 0.05;
+          const barH = Math.max(3, val * (h - 6));
           const x = i * (barW + gap);
           const y = h - barH;
           ctx.beginPath();
-          ctx.roundRect(x, y, barW, barH, Math.min(4, barW / 2));
+          ctx.roundRect(x, y, barW, barH, Math.min(2, barW / 2));
           ctx.fill();
         }
       } else if (mode === 'waveform') {
-        ctx.lineWidth = 2.5;
+        ctx.lineWidth = 2;
         const grad = ctx.createLinearGradient(0, 0, w, 0);
-        grad.addColorStop(0, '#22d3ee');
-        grad.addColorStop(0.5, '#38bdf8');
-        grad.addColorStop(1, '#fb7185');
+        grad.addColorStop(0, '#1a1a1a');
+        grad.addColorStop(0.5, '#d44d44');
+        grad.addColorStop(1, '#1a1a1a');
         ctx.strokeStyle = grad;
         ctx.beginPath();
 
@@ -82,7 +82,6 @@ export const AudioVisualizer: React.FC<AudioVisualizerProps> = ({
         }
         ctx.stroke();
       } else {
-        // Circular radial bars
         const cx = w / 2;
         const cy = h / 2;
         const baseR = Math.min(w, h) * 0.28;
@@ -93,15 +92,15 @@ export const AudioVisualizer: React.FC<AudioVisualizerProps> = ({
           const angle = (i / spokes) * Math.PI * 2 - Math.PI / 2;
           const bin = Math.min(freq.length - 1, Math.floor((i / spokes) * (freq.length * 0.7)));
           const val = isPlaying ? freq[bin] / 255 : 0.08;
-          const len = 4 + val * maxExtend;
+          const len = 3 + val * maxExtend;
 
           const x1 = cx + Math.cos(angle) * baseR;
           const y1 = cy + Math.sin(angle) * baseR;
           const x2 = cx + Math.cos(angle) * (baseR + len);
           const y2 = cy + Math.sin(angle) * (baseR + len);
 
-          ctx.strokeStyle = i % 2 === 0 ? 'rgba(34, 211, 238, 0.85)' : 'rgba(251, 113, 133, 0.8)';
-          ctx.lineWidth = 2.5;
+          ctx.strokeStyle = i % 4 === 0 ? '#d44d44' : 'rgba(26, 26, 26, 0.72)';
+          ctx.lineWidth = 2;
           ctx.lineCap = 'round';
           ctx.beginPath();
           ctx.moveTo(x1, y1);

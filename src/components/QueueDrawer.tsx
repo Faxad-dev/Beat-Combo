@@ -19,6 +19,7 @@ import {
 import { CSS } from '@dnd-kit/utilities';
 import {
   AlertTriangle,
+  Bookmark,
   FileText,
   GripVertical,
   ListMusic,
@@ -38,8 +39,11 @@ interface QueueDrawerProps {
   maxFileSizeMb: number;
   uploading: boolean;
   uploadError: string | null;
+  savedTrackIds?: Set<string>;
+  onBookmarkTrack?: (track: TrackMetadata) => void;
   onSelectTrack: (trackId: string) => void;
   onUploadTrack: (file: File, lrcFile?: File | null) => void;
+  onLoadSampleBeat: () => void;
   onAttachLrc: (trackId: string, lrcFile: File) => void;
   onReorderQueue: (orderedIds: string[]) => void;
   onRemoveTrack: (trackId: string) => void;
@@ -57,6 +61,8 @@ interface SortableTrackRowProps {
   isPlaying: boolean;
   canReorder: boolean;
   canRemove: boolean;
+  isBookmarked: boolean;
+  onBookmark?: () => void;
   onSelect: () => void;
   onRemove: () => void;
   onAttachLrc: (file: File) => void;
@@ -68,6 +74,8 @@ const SortableTrackRow: React.FC<SortableTrackRowProps> = ({
   isPlaying,
   canReorder,
   canRemove,
+  isBookmarked,
+  onBookmark,
   onSelect,
   onRemove,
   onAttachLrc,
@@ -87,12 +95,12 @@ const SortableTrackRow: React.FC<SortableTrackRowProps> = ({
     <div
       ref={setNodeRef}
       style={style}
-      className={`flex items-center gap-2.5 p-2.5 rounded-2xl border transition-colors ${
-        isDragging ? 'opacity-70 bg-white/10 border-cyan-400/40 z-20' : ''
+      className={`flex items-center gap-2.5 p-2.5 border transition-colors ${
+        isDragging ? 'opacity-75 bg-[#f2efeb] border-[#1a1a1a] z-20' : ''
       } ${
         isActive
-          ? 'bg-cyan-400/10 border-cyan-400/30'
-          : 'bg-[#07090f]/70 border-white/6 hover:border-white/14'
+          ? 'bg-[#f2efeb] border-[#1a1a1a]'
+          : 'bg-white border-[#1a1a1a]/15 hover:border-[#1a1a1a]/50'
       }`}
     >
       {canReorder && (
@@ -101,7 +109,7 @@ const SortableTrackRow: React.FC<SortableTrackRowProps> = ({
           {...attributes}
           {...listeners}
           aria-label={`Reorder ${track.title}`}
-          className="min-w-[32px] min-h-[44px] flex items-center justify-center text-slate-500 hover:text-slate-300 touch-none cursor-grab active:cursor-grabbing"
+          className="min-w-[32px] min-h-[44px] flex items-center justify-center text-[#1a1a1a]/40 hover:text-[#1a1a1a] touch-none cursor-grab active:cursor-grabbing"
         >
           <GripVertical className="w-4 h-4" aria-hidden="true" />
         </button>
@@ -113,7 +121,7 @@ const SortableTrackRow: React.FC<SortableTrackRowProps> = ({
         disabled={!canReorder}
         className="flex-1 min-w-0 text-left flex items-center gap-3 min-h-[44px]"
       >
-        <div className="w-10 h-10 rounded-xl overflow-hidden bg-white/8 shrink-0 flex items-center justify-center">
+        <div className="w-10 h-10 border border-[#1a1a1a]/20 bg-[#f2efeb] shrink-0 overflow-hidden flex items-center justify-center">
           {track.coverDataUrl ? (
             <img
               src={track.coverDataUrl}
@@ -123,22 +131,22 @@ const SortableTrackRow: React.FC<SortableTrackRowProps> = ({
             />
           ) : (
             <Play
-              className={`w-4 h-4 ${isActive && isPlaying ? 'text-cyan-400' : 'text-slate-400'}`}
+              className={`w-4 h-4 ${isActive && isPlaying ? 'text-[#d44d44]' : 'text-[#1a1a1a]/60'}`}
               aria-hidden="true"
             />
           )}
         </div>
         <div className="min-w-0 flex-1">
-          <div className={`text-sm font-semibold truncate ${isActive ? 'text-cyan-300' : 'text-white'}`}>
+          <div className={`text-sm font-semibold truncate ${isActive ? 'text-[#d44d44]' : 'text-[#1a1a1a]'}`}>
             {track.title}
           </div>
-          <div className="text-xs text-slate-400 truncate flex items-center gap-1.5">
+          <div className="text-xs text-[#1a1a1a]/60 truncate flex items-center gap-1.5">
             <span className="truncate">{track.artist}</span>
             <span aria-hidden="true">·</span>
             <span className="font-mono tabular-nums shrink-0">{formatDuration(track.durationSec)}</span>
             {track.iosWarning && (
               <AlertTriangle
-                className="w-3.5 h-3.5 text-amber-400 shrink-0"
+                className="w-3.5 h-3.5 text-[#d44d44] shrink-0"
                 aria-label="Format may not decode on iOS Safari"
               />
             )}
@@ -146,42 +154,60 @@ const SortableTrackRow: React.FC<SortableTrackRowProps> = ({
         </div>
       </button>
 
-      {canRemove && (
-        <div className="flex items-center gap-1 shrink-0">
-          <input
-            ref={lrcInputRef}
-            type="file"
-            accept=".lrc,text/plain"
-            className="hidden"
-            onChange={(e) => {
-              const f = e.target.files?.[0];
-              if (f) onAttachLrc(f);
-              e.target.value = '';
-            }}
-          />
+      <div className="flex items-center gap-1 shrink-0">
+        {onBookmark && (
           <button
             type="button"
-            onClick={() => lrcInputRef.current?.click()}
-            title={track.lrcContent ? 'Update .lrc lyrics' : 'Attach .lrc lyrics'}
-            aria-label={`Attach .lrc lyrics for ${track.title}`}
-            className={`min-w-[36px] min-h-[40px] rounded-xl flex items-center justify-center transition-colors ${
-              track.lrcContent
-                ? 'text-cyan-300 bg-cyan-400/12'
-                : 'text-slate-500 hover:text-slate-200 hover:bg-white/8'
+            onClick={onBookmark}
+            title={isBookmarked ? 'Saved to Cloud Track Log' : 'Save track metadata to Cloud'}
+            aria-label={`Save ${track.title} to Cloud Track Log`}
+            className={`min-w-[36px] min-h-[40px] flex items-center justify-center transition-colors ${
+              isBookmarked
+                ? 'text-[#d44d44] bg-[#d44d44]/10'
+                : 'text-[#1a1a1a]/45 hover:text-[#1a1a1a] hover:bg-[#f2efeb]'
             }`}
           >
-            <FileText className="w-4 h-4" aria-hidden="true" />
+            <Bookmark className="w-4 h-4" aria-hidden="true" />
           </button>
-          <button
-            type="button"
-            onClick={onRemove}
-            aria-label={`Remove ${track.title} from queue`}
-            className="min-w-[36px] min-h-[40px] rounded-xl text-slate-500 hover:text-rose-300 hover:bg-rose-500/12 flex items-center justify-center transition-colors"
-          >
-            <Trash2 className="w-4 h-4" aria-hidden="true" />
-          </button>
-        </div>
-      )}
+        )}
+
+        {canRemove && (
+          <>
+            <input
+              ref={lrcInputRef}
+              type="file"
+              accept=".lrc,text/plain"
+              className="hidden"
+              onChange={(e) => {
+                const f = e.target.files?.[0];
+                if (f) onAttachLrc(f);
+                e.target.value = '';
+              }}
+            />
+            <button
+              type="button"
+              onClick={() => lrcInputRef.current?.click()}
+              title={track.lrcContent ? 'Update .lrc lyrics' : 'Attach .lrc lyrics'}
+              aria-label={`Attach .lrc lyrics for ${track.title}`}
+              className={`min-w-[36px] min-h-[40px] flex items-center justify-center transition-colors ${
+                track.lrcContent
+                  ? 'text-[#d44d44] bg-[#d44d44]/10'
+                  : 'text-[#1a1a1a]/45 hover:text-[#1a1a1a] hover:bg-[#f2efeb]'
+              }`}
+            >
+              <FileText className="w-4 h-4" aria-hidden="true" />
+            </button>
+            <button
+              type="button"
+              onClick={onRemove}
+              aria-label={`Remove ${track.title} from queue`}
+              className="min-w-[36px] min-h-[40px] text-[#1a1a1a]/45 hover:text-[#d44d44] hover:bg-[#d44d44]/10 flex items-center justify-center transition-colors"
+            >
+              <Trash2 className="w-4 h-4" aria-hidden="true" />
+            </button>
+          </>
+        )}
+      </div>
     </div>
   );
 };
@@ -195,8 +221,11 @@ export const QueueDrawer: React.FC<QueueDrawerProps> = ({
   maxFileSizeMb,
   uploading,
   uploadError,
+  savedTrackIds,
+  onBookmarkTrack,
   onSelectTrack,
   onUploadTrack,
+  onLoadSampleBeat,
   onAttachLrc,
   onReorderQueue,
   onRemoveTrack,
@@ -240,14 +269,14 @@ export const QueueDrawer: React.FC<QueueDrawerProps> = ({
         e.preventDefault();
         handleFilesSelected(e.dataTransfer.files);
       }}
-      className="rounded-3xl bg-[#0e131f]/90 backdrop-blur-md border border-white/10 p-5 flex flex-col gap-4 h-full"
+      className="bg-white border-[1.5px] border-[#1a1a1a] shadow-[10px_10px_0_rgba(26,26,26,0.08)] p-5 flex flex-col gap-4 h-full"
     >
-      <div className="flex items-center justify-between gap-2">
+      <div className="flex items-center justify-between gap-2 pb-3 border-b border-[#1a1a1a]/12">
         <div className="flex items-center gap-2.5">
-          <ListMusic className="w-5 h-5 text-cyan-400" aria-hidden="true" />
-          <h2 className="font-display text-lg font-bold text-white">Queue</h2>
+          <ListMusic className="w-5 h-5 text-[#d44d44]" aria-hidden="true" />
+          <h2 className="font-display italic text-2xl font-semibold text-[#1a1a1a]">Queue</h2>
         </div>
-        <span className="text-xs font-mono tabular-nums text-slate-400">
+        <span className="text-xs font-mono tabular-nums text-[#1a1a1a]/60">
           {queue.length} {queue.length === 1 ? 'track' : 'tracks'}
         </span>
       </div>
@@ -269,7 +298,7 @@ export const QueueDrawer: React.FC<QueueDrawerProps> = ({
             type="button"
             disabled={uploading}
             onClick={() => fileInputRef.current?.click()}
-            className="w-full min-h-[52px] px-4 py-3 rounded-2xl border border-dashed border-cyan-400/35 bg-cyan-400/6 hover:bg-cyan-400/12 text-cyan-200 text-sm font-medium flex items-center justify-center gap-2 transition-colors disabled:opacity-50"
+            className="w-full min-h-[50px] px-4 py-3 border border-dashed border-[#1a1a1a]/45 bg-[#f2efeb] hover:border-[#d44d44] hover:text-[#d44d44] text-[#1a1a1a] text-xs font-mono uppercase tracking-wider font-semibold flex items-center justify-center gap-2 transition-colors disabled:opacity-50"
           >
             {uploading ? (
               <>
@@ -279,12 +308,12 @@ export const QueueDrawer: React.FC<QueueDrawerProps> = ({
             ) : (
               <>
                 <Plus className="w-4 h-4" aria-hidden="true" />
-                <span>Add Audio Files (MP3, M4A, WAV)</span>
+                <span>Add Audio Files</span>
               </>
             )}
           </button>
-          <p className="mt-1.5 text-[11px] text-slate-500 text-center">
-            Max {maxFileSizeMb} MB/track · Drop audio + optional .lrc lyrics · OGG/FLAC warn on iOS
+          <p className="mt-2 font-mono text-[10px] text-[#1a1a1a]/55 text-center">
+            Max {maxFileSizeMb} MB/track · MP3, M4A, WAV + optional .lrc
           </p>
         </div>
       )}
@@ -292,21 +321,31 @@ export const QueueDrawer: React.FC<QueueDrawerProps> = ({
       {uploadError && (
         <div
           role="alert"
-          className="p-3 rounded-xl bg-rose-500/12 border border-rose-400/30 text-xs text-rose-200"
+          className="p-3 border border-[#d44d44] bg-[#d44d44]/8 text-xs text-[#1a1a1a]"
         >
           {uploadError}
         </div>
       )}
 
       {queue.length === 0 ? (
-        <div className="flex-1 flex flex-col items-center justify-center text-center py-8 px-4 text-slate-500 space-y-2">
-          <ListMusic className="w-8 h-8 text-slate-600" aria-hidden="true" />
-          <p className="text-sm text-slate-400">Queue is empty</p>
-          <p className="text-xs text-slate-500">
+        <div className="flex-1 flex flex-col items-center justify-center text-center py-8 px-4 space-y-3">
+          <ListMusic className="w-8 h-8 text-[#1a1a1a]/30" aria-hidden="true" />
+          <p className="font-display italic text-xl text-[#1a1a1a]">Queue is empty</p>
+          <p className="text-xs text-[#1a1a1a]/60 max-w-xs leading-relaxed">
             {canAddSongs
               ? 'Upload local audio tracks from your phone or laptop to sync across all devices.'
               : 'Only the host can add songs right now.'}
           </p>
+          {canAddSongs && (
+            <button
+              type="button"
+              disabled={uploading}
+              onClick={onLoadSampleBeat}
+              className="mt-1 min-h-[42px] px-4 bg-[#1a1a1a] hover:bg-[#d44d44] text-white font-mono text-[11px] uppercase tracking-wider transition-colors disabled:opacity-50"
+            >
+              Load 120 BPM Test Beat
+            </button>
+          )}
         </div>
       ) : (
         <div className="flex-1 overflow-y-auto space-y-2 pr-0.5">
@@ -324,6 +363,8 @@ export const QueueDrawer: React.FC<QueueDrawerProps> = ({
                   isPlaying={isPlaying}
                   canReorder={canControl}
                   canRemove={canAddSongs}
+                  isBookmarked={Boolean(savedTrackIds?.has(`trk_${track.id}`))}
+                  onBookmark={onBookmarkTrack ? () => onBookmarkTrack(track) : undefined}
                   onSelect={() => onSelectTrack(track.id)}
                   onRemove={() => onRemoveTrack(track.id)}
                   onAttachLrc={(file) => onAttachLrc(track.id, file)}

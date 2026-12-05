@@ -79,7 +79,11 @@ export const CircularPlayer: React.FC<CircularPlayerProps> = ({
   const [draggingSeek, setDraggingSeek] = useState<number | null>(null);
 
   const isPlaying = playback.status === 'playing';
-  const duration = track?.durationSec || 0;
+  const duration = track
+    ? track.durationSec > 0
+      ? track.durationSec
+      : engine.getTrackDurationSec(track.id)
+    : 0;
 
   useEffect(() => {
     let rafId = 0;
@@ -107,7 +111,6 @@ export const CircularPlayer: React.FC<CircularPlayerProps> = ({
   const displayPos = draggingSeek ?? positionSec;
   const progressFraction = duration > 0 ? Math.min(1, Math.max(0, displayPos / duration)) : 0;
 
-  // SVG progress ring geometry
   const ringRadius = 118;
   const ringCircumference = 2 * Math.PI * ringRadius;
   const ringOffset = ringCircumference * (1 - progressFraction);
@@ -118,22 +121,24 @@ export const CircularPlayer: React.FC<CircularPlayerProps> = ({
   return (
     <section
       aria-label="Synchronized audio player"
-      className="w-full rounded-3xl bg-[#0e131f]/90 backdrop-blur-md border border-white/10 p-5 sm:p-7 flex flex-col items-center gap-6"
+      className="w-full bg-white border-[1.5px] border-[#1a1a1a] shadow-[12px_12px_0_rgba(26,26,26,0.08)] p-5 sm:p-7 flex flex-col items-center gap-6"
     >
       {/* Mode bar */}
-      <div className="w-full flex flex-wrap items-center justify-between gap-2">
+      <div className="w-full flex flex-wrap items-center justify-between gap-2 pb-3 border-b border-[#1a1a1a]/10">
         <div
           role="group"
           aria-label="Visualizer style"
-          className="inline-flex items-center gap-1 p-1 rounded-xl bg-[#07090f] border border-white/8"
+          className="inline-flex items-center gap-1 p-1 bg-[#f2efeb] border border-[#1a1a1a]/15"
         >
           {(['bars', 'circular', 'waveform'] as VisualizerMode[]).map((m) => (
             <button
               key={m}
               type="button"
               onClick={() => setVizMode(m)}
-              className={`px-3 min-h-[36px] rounded-lg text-xs font-medium capitalize transition-colors whitespace-nowrap ${
-                vizMode === m ? 'bg-white/14 text-white' : 'text-slate-400 hover:text-white'
+              className={`px-3 min-h-[36px] font-mono text-[11px] uppercase tracking-wider transition-colors whitespace-nowrap ${
+                vizMode === m
+                  ? 'bg-[#1a1a1a] text-[#f2efeb] font-medium'
+                  : 'text-[#1a1a1a]/65 hover:text-[#1a1a1a]'
               }`}
             >
               {m}
@@ -147,10 +152,10 @@ export const CircularPlayer: React.FC<CircularPlayerProps> = ({
               type="button"
               onClick={() => setShowLyrics((s) => !s)}
               aria-pressed={showLyrics}
-              className={`min-h-[40px] px-3 rounded-xl text-xs font-medium border flex items-center gap-1.5 transition-colors whitespace-nowrap ${
+              className={`min-h-[40px] px-3 font-mono text-[11px] uppercase tracking-wider border flex items-center gap-1.5 transition-colors whitespace-nowrap ${
                 showLyrics
-                  ? 'bg-cyan-400/18 border-cyan-400/40 text-cyan-200'
-                  : 'bg-[#07090f] border-white/10 text-slate-300 hover:text-white'
+                  ? 'bg-[#1a1a1a] border-[#1a1a1a] text-white'
+                  : 'bg-[#f2efeb] border-[#1a1a1a]/20 text-[#1a1a1a] hover:border-[#1a1a1a]'
               }`}
             >
               <FileText className="w-3.5 h-3.5" aria-hidden="true" />
@@ -161,10 +166,10 @@ export const CircularPlayer: React.FC<CircularPlayerProps> = ({
             type="button"
             onClick={onTogglePartyMode}
             disabled={!isHost && !settings.partyMode}
-            className={`min-h-[40px] px-3.5 rounded-xl text-xs font-semibold border flex items-center gap-1.5 transition-colors whitespace-nowrap ${
+            className={`min-h-[40px] px-3.5 font-mono text-[11px] uppercase tracking-wider border flex items-center gap-1.5 transition-colors whitespace-nowrap ${
               settings.partyMode
-                ? 'bg-rose-500/20 border-rose-400/50 text-rose-200'
-                : 'bg-[#07090f] border-white/10 text-slate-300 hover:text-white disabled:opacity-45'
+                ? 'bg-[#d44d44] border-[#d44d44] text-white'
+                : 'bg-[#f2efeb] border-[#1a1a1a]/20 text-[#1a1a1a] hover:border-[#1a1a1a] disabled:opacity-40'
             }`}
             title={isHost ? 'Toggle synchronized light show across all phones' : 'Party Mode'}
           >
@@ -174,7 +179,7 @@ export const CircularPlayer: React.FC<CircularPlayerProps> = ({
         </div>
       </div>
 
-      {/* Center Stage: Circular Album Art + Ring OR Synced Lyrics */}
+      {/* Center Stage: Circular Album Art + Progress Ring OR Synced Lyrics */}
       {!showLyrics ? (
         <div className="relative w-[256px] h-[256px] sm:w-[276px] sm:h-[276px] flex items-center justify-center">
           {vizMode === 'circular' && (
@@ -188,27 +193,21 @@ export const CircularPlayer: React.FC<CircularPlayerProps> = ({
             className="w-full h-full -rotate-90 pointer-events-none"
             aria-hidden="true"
           >
-            <defs>
-              <linearGradient id="ringGrad" x1="0%" y1="0%" x2="100%" y2="100%">
-                <stop offset="0%" stopColor="#22d3ee" />
-                <stop offset="100%" stopColor="#fb7185" />
-              </linearGradient>
-            </defs>
             <circle
               cx="130"
               cy="130"
               r={ringRadius}
               fill="none"
-              stroke="rgba(255,255,255,0.08)"
-              strokeWidth="6"
+              stroke="rgba(26,26,26,0.12)"
+              strokeWidth="4"
             />
             <circle
               cx="130"
               cy="130"
               r={ringRadius}
               fill="none"
-              stroke="url(#ringGrad)"
-              strokeWidth="6"
+              stroke="#d44d44"
+              strokeWidth="4.5"
               strokeLinecap="round"
               strokeDasharray={ringCircumference}
               strokeDashoffset={ringOffset}
@@ -216,7 +215,7 @@ export const CircularPlayer: React.FC<CircularPlayerProps> = ({
           </svg>
 
           <div
-            className={`absolute w-[184px] h-[184px] sm:w-[198px] sm:h-[198px] rounded-full overflow-hidden border border-white/12 bg-[#07090f] shadow-2xl flex items-center justify-center ${
+            className={`absolute w-[184px] h-[184px] sm:w-[198px] sm:h-[198px] rounded-full overflow-hidden border-[1.5px] border-[#1a1a1a] bg-[#f2efeb] shadow-md flex items-center justify-center ${
               isPlaying ? 'animate-[spin_28s_linear_infinite]' : ''
             }`}
           >
@@ -228,21 +227,21 @@ export const CircularPlayer: React.FC<CircularPlayerProps> = ({
                 className="w-full h-full object-cover"
               />
             ) : (
-              <div className="w-full h-full bg-gradient-to-br from-[#0d1b2a] via-[#101829] to-[#231123] flex flex-col items-center justify-center gap-2 text-slate-400">
+              <div className="w-full h-full bg-[#1a1a1a] flex flex-col items-center justify-center gap-2 text-[#f2efeb]">
                 {track ? (
-                  <Disc3 className="w-14 h-14 text-cyan-400/75" aria-hidden="true" />
+                  <Disc3 className="w-14 h-14 text-[#d44d44]" aria-hidden="true" />
                 ) : (
-                  <Music className="w-12 h-12 text-slate-600" aria-hidden="true" />
+                  <Music className="w-12 h-12 text-[#f2efeb]/45" aria-hidden="true" />
                 )}
               </div>
             )}
-            <div className="absolute w-7 h-7 rounded-full bg-[#07090f] border border-white/20" />
+            <div className="absolute w-7 h-7 rounded-full bg-[#f2efeb] border-[1.5px] border-[#1a1a1a]" />
           </div>
         </div>
       ) : (
         <div
           aria-label="Synced lyrics"
-          className="w-full h-[256px] sm:h-[276px] rounded-2xl bg-[#07090f]/80 border border-white/8 p-5 overflow-y-auto flex flex-col items-center justify-center text-center gap-3"
+          className="w-full h-[256px] sm:h-[276px] bg-[#f2efeb] border border-[#1a1a1a]/15 p-5 overflow-y-auto flex flex-col items-center justify-center text-center gap-3"
         >
           {lrcLines.slice(Math.max(0, activeLrcIdx - 2), activeLrcIdx + 4).map((line, i) => {
             const actualIdx = Math.max(0, activeLrcIdx - 2) + i;
@@ -252,8 +251,8 @@ export const CircularPlayer: React.FC<CircularPlayerProps> = ({
                 key={`${line.timeSec}-${actualIdx}`}
                 className={`transition-all duration-200 leading-snug ${
                   isCurrent
-                    ? 'text-lg sm:text-xl font-semibold text-cyan-300 scale-[1.02]'
-                    : 'text-sm text-slate-500'
+                    ? 'font-display italic text-2xl sm:text-3xl font-semibold text-[#d44d44]'
+                    : 'text-sm text-[#1a1a1a]/45'
                 }`}
               >
                 {line.text}
@@ -266,30 +265,32 @@ export const CircularPlayer: React.FC<CircularPlayerProps> = ({
       {/* Track Metadata */}
       {track ? (
         <div className="w-full text-center space-y-1 max-w-md">
-          <h2 className="font-display text-xl sm:text-2xl font-bold text-white truncate">
+          <h2 className="font-display text-2xl sm:text-3xl font-semibold text-[#1a1a1a] truncate">
             {track.title}
           </h2>
-          <p className="text-sm text-slate-400 truncate">
+          <p className="text-sm text-[#1a1a1a]/65 truncate">
             {track.artist}
             {track.album ? ` · ${track.album}` : ''}
           </p>
           {track.iosWarning && (
-            <p className="text-xs text-amber-300 pt-1">
+            <p className="font-mono text-[11px] text-[#d44d44] pt-1">
               OGG/FLAC format may fail on iOS Safari — MP3 or M4A recommended
             </p>
           )}
         </div>
       ) : (
         <div className="w-full text-center space-y-2 py-2">
-          <h2 className="font-display text-xl font-semibold text-white">No song queued yet</h2>
-          <p className="text-sm text-slate-400">
-            {isHost ? 'Add an MP3, M4A, or WAV file to start the party.' : 'Waiting for the host to add a song.'}
+          <h2 className="font-display italic text-2xl font-semibold text-[#1a1a1a]">
+            No song queued yet
+          </h2>
+          <p className="text-sm text-[#1a1a1a]/60">
+            {isHost ? 'Add an MP3, M4A, WAV, or sample beat to start the room.' : 'Waiting for the host to add a song.'}
           </p>
           {isHost && (
             <button
               type="button"
               onClick={onOpenQueue}
-              className="mt-2 min-h-[44px] px-5 rounded-xl bg-cyan-400 text-slate-950 font-semibold text-sm hover:bg-cyan-300 transition-colors"
+              className="mt-2 min-h-[44px] px-5 bg-[#1a1a1a] hover:bg-[#d44d44] text-white font-mono text-xs uppercase tracking-widest transition-colors"
             >
               Add Songs to Queue
             </button>
@@ -299,7 +300,7 @@ export const CircularPlayer: React.FC<CircularPlayerProps> = ({
 
       {/* Linear Visualizer Strip (when Bars or Waveform mode active) */}
       {vizMode !== 'circular' && (
-        <div className="w-full h-14 px-2">
+        <div className="w-full h-14 px-1">
           <AudioVisualizer engine={engine} mode={vizMode} isPlaying={isPlaying} />
         </div>
       )}
@@ -335,7 +336,7 @@ export const CircularPlayer: React.FC<CircularPlayerProps> = ({
           }}
           className="syncbeat-slider w-full disabled:opacity-40"
         />
-        <div className="flex justify-between text-xs font-mono tabular-nums text-slate-400">
+        <div className="flex justify-between text-xs font-mono tabular-nums text-[#1a1a1a]/60">
           <span>{formatTime(displayPos)}</span>
           <span>{formatTime(duration)}</span>
         </div>
@@ -343,14 +344,14 @@ export const CircularPlayer: React.FC<CircularPlayerProps> = ({
 
       {/* Host readiness prompt when guests are still downloading */}
       {track && !isPlaying && isHost && guests.length > 1 && !allReady && (
-        <div className="w-full p-3.5 rounded-2xl bg-[#07090f] border border-amber-400/25 flex flex-wrap items-center justify-between gap-3 text-xs">
-          <span className="text-amber-200">
+        <div className="w-full p-3.5 bg-[#f2efeb] border border-[#1a1a1a]/25 flex flex-wrap items-center justify-between gap-3 text-xs">
+          <span className="text-[#1a1a1a]">
             {readyGuests} of {guests.length} devices ready — waiting on downloads
           </span>
           <button
             type="button"
             onClick={() => onPlayback(playback.status === 'paused' ? 'resume' : 'play')}
-            className="min-h-[36px] px-3.5 rounded-lg bg-amber-400 text-slate-950 font-semibold hover:bg-amber-300 transition-colors whitespace-nowrap"
+            className="min-h-[36px] px-3.5 bg-[#d44d44] text-white font-mono text-[11px] uppercase tracking-wider hover:bg-[#1a1a1a] transition-colors whitespace-nowrap"
           >
             Start anyway
           </button>
@@ -365,8 +366,8 @@ export const CircularPlayer: React.FC<CircularPlayerProps> = ({
           disabled={!isHost}
           aria-label="Toggle shuffle"
           aria-pressed={settings.shuffle}
-          className={`min-w-[44px] min-h-[44px] rounded-xl flex items-center justify-center transition-colors disabled:opacity-35 ${
-            settings.shuffle ? 'text-cyan-400 bg-cyan-400/12' : 'text-slate-400 hover:text-white'
+          className={`min-w-[44px] min-h-[44px] flex items-center justify-center transition-colors disabled:opacity-30 ${
+            settings.shuffle ? 'text-[#d44d44] bg-[#d44d44]/10' : 'text-[#1a1a1a]/55 hover:text-[#1a1a1a]'
           }`}
         >
           <Shuffle className="w-5 h-5" aria-hidden="true" />
@@ -377,7 +378,7 @@ export const CircularPlayer: React.FC<CircularPlayerProps> = ({
           onClick={() => onPlayback('prev')}
           disabled={!track || !canControl}
           aria-label="Previous track"
-          className="min-w-[48px] min-h-[48px] rounded-2xl bg-white/6 hover:bg-white/12 text-white flex items-center justify-center transition-colors disabled:opacity-35"
+          className="min-w-[48px] min-h-[48px] border border-[#1a1a1a]/20 hover:border-[#1a1a1a] bg-[#f2efeb] text-[#1a1a1a] flex items-center justify-center transition-colors disabled:opacity-30"
         >
           <SkipBack className="w-5 h-5" aria-hidden="true" />
         </button>
@@ -389,7 +390,7 @@ export const CircularPlayer: React.FC<CircularPlayerProps> = ({
           }
           disabled={!track || !canControl}
           aria-label={isPlaying ? 'Pause playback for room' : 'Play for everyone'}
-          className="w-16 h-16 rounded-full bg-gradient-to-br from-cyan-400 to-sky-400 hover:from-cyan-300 hover:to-sky-300 disabled:opacity-35 text-slate-950 flex items-center justify-center shadow-lg shadow-cyan-500/20 transition-transform active:scale-95"
+          className="w-16 h-16 rounded-full bg-[#1a1a1a] hover:bg-[#d44d44] disabled:opacity-30 text-[#f2efeb] flex items-center justify-center transition-colors active:scale-95"
         >
           {isPlaying ? (
             <Pause className="w-7 h-7 fill-current" aria-hidden="true" />
@@ -403,7 +404,7 @@ export const CircularPlayer: React.FC<CircularPlayerProps> = ({
           onClick={() => onPlayback('next')}
           disabled={!track || !canControl}
           aria-label="Next track"
-          className="min-w-[48px] min-h-[48px] rounded-2xl bg-white/6 hover:bg-white/12 text-white flex items-center justify-center transition-colors disabled:opacity-35"
+          className="min-w-[48px] min-h-[48px] border border-[#1a1a1a]/20 hover:border-[#1a1a1a] bg-[#f2efeb] text-[#1a1a1a] flex items-center justify-center transition-colors disabled:opacity-30"
         >
           <SkipForward className="w-5 h-5" aria-hidden="true" />
         </button>
@@ -413,10 +414,10 @@ export const CircularPlayer: React.FC<CircularPlayerProps> = ({
           onClick={onCycleRepeat}
           disabled={!isHost}
           aria-label={`Repeat mode: ${settings.repeat}`}
-          className={`min-w-[44px] min-h-[44px] rounded-xl flex items-center justify-center transition-colors disabled:opacity-35 ${
+          className={`min-w-[44px] min-h-[44px] flex items-center justify-center transition-colors disabled:opacity-30 ${
             settings.repeat !== 'off'
-              ? 'text-cyan-400 bg-cyan-400/12'
-              : 'text-slate-400 hover:text-white'
+              ? 'text-[#d44d44] bg-[#d44d44]/10'
+              : 'text-[#1a1a1a]/55 hover:text-[#1a1a1a]'
           }`}
         >
           {settings.repeat === 'one' ? (
@@ -428,7 +429,7 @@ export const CircularPlayer: React.FC<CircularPlayerProps> = ({
       </div>
 
       {!canControl && track && (
-        <p className="text-xs text-slate-400 text-center">
+        <p className="text-xs text-[#1a1a1a]/60 text-center">
           Playback is controlled by the host · Adjust your own speaker volume below
         </p>
       )}
@@ -439,12 +440,12 @@ export const CircularPlayer: React.FC<CircularPlayerProps> = ({
           type="button"
           onClick={onToggleMute}
           aria-label={muted ? 'Unmute this device' : 'Mute this device'}
-          className="min-w-[44px] min-h-[44px] rounded-xl bg-white/6 hover:bg-white/10 text-slate-200 flex items-center justify-center shrink-0 transition-colors"
+          className="min-w-[44px] min-h-[44px] border border-[#1a1a1a]/20 hover:border-[#1a1a1a] bg-[#f2efeb] text-[#1a1a1a] flex items-center justify-center shrink-0 transition-colors"
         >
           {muted || volume === 0 ? (
-            <VolumeX className="w-5 h-5 text-rose-400" aria-hidden="true" />
+            <VolumeX className="w-5 h-5 text-[#d44d44]" aria-hidden="true" />
           ) : (
-            <Volume2 className="w-5 h-5 text-cyan-400" aria-hidden="true" />
+            <Volume2 className="w-5 h-5 text-[#1a1a1a]" aria-hidden="true" />
           )}
         </button>
         <input
@@ -457,7 +458,7 @@ export const CircularPlayer: React.FC<CircularPlayerProps> = ({
           onChange={(e) => onVolumeChange(Number(e.target.value))}
           className="syncbeat-slider flex-1"
         />
-        <span className="w-10 text-right text-xs font-mono tabular-nums text-slate-400">
+        <span className="w-10 text-right text-xs font-mono tabular-nums text-[#1a1a1a]/65">
           {muted ? '0%' : `${Math.round(volume * 100)}%`}
         </span>
       </div>
