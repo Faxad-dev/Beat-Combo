@@ -104,21 +104,45 @@ export function useSyncBeatRoom() {
     return true;
   }, []);
 
-  const pushStatusUpdate = useCallback(() => {
-    const t = telemetryRef.current;
-    const rtt = Math.round(clockRef.current?.getMedianRttMs() || 0);
-    setLatencyMs(rtt);
-    setDriftMs(t.driftMs);
-    sendRaw({
-      type: 'guest:status',
-      status: t.status,
-      downloadProgress: t.downloadProgress,
-      latencyMs: rtt,
-      driftMs: t.driftMs,
-      manualOffsetMs: engineRef.current?.getManualOffsetMs() || 0,
-      audioUnlocked: t.audioUnlocked,
-    });
-  }, [sendRaw]);
+  const lastStatusPushRef = useRef<{ ts: number; status: string; unlocked: boolean }>({
+    ts: 0,
+    status: '',
+    unlocked: false,
+  });
+
+  const pushStatusUpdate = useCallback(
+    (force = false) => {
+      const t = telemetryRef.current;
+      const rtt = Math.round(clockRef.current?.getMedianRttMs() || 0);
+      setLatencyMs(rtt);
+      setDriftMs(t.driftMs);
+      const now = Date.now();
+      const prev = lastStatusPushRef.current;
+      if (
+        !force &&
+        t.status === prev.status &&
+        t.audioUnlocked === prev.unlocked &&
+        now - prev.ts < 450
+      ) {
+        return;
+      }
+      lastStatusPushRef.current = {
+        ts: now,
+        status: t.status,
+        unlocked: t.audioUnlocked,
+      };
+      sendRaw({
+        type: 'guest:status',
+        status: t.status,
+        downloadProgress: t.downloadProgress,
+        latencyMs: rtt,
+        driftMs: t.driftMs,
+        manualOffsetMs: engineRef.current?.getManualOffsetMs() || 0,
+        audioUnlocked: t.audioUnlocked,
+      });
+    },
+    [sendRaw]
+  );
 
   const runClockSyncBurst = useCallback(
     (sampleCount: number, intervalMs = 60) => {
@@ -149,7 +173,7 @@ export function useSyncBeatRoom() {
         telemetryRef.current = telemetry;
         setAudioUnlocked(telemetry.audioUnlocked);
         setDriftMs(telemetry.driftMs);
-        pushStatusUpdate();
+        pushStatusUpdate(false);
       },
       () => {
         // Triggered on visibility return from background/screen lock on mobile
@@ -343,17 +367,30 @@ export function useSyncBeatRoom() {
 
         setRoom(msg.room);
 
-        if (
-          prevTrackId !== nextTrackId ||
-          nextCmdSeq > prevCmdSeq ||
-          (nextTrackId && !engineRef.current?.hasDecodedTrack(nextTrackId))
-        ) {
+        const trackChanged = prevTrackId !== nextTrackId;
+        const cmdAdvanced = nextCmdSeq > prevCmdSeq;
+        if (trackChanged || cmdAdvanced) {
+          engineRef.current?.clearFailedTrack(nextTrackId || undefined);
+        }
+
+        const shouldLoadActive =
+          Boolean(nextTrackId) &&
+          !engineRef.current?.hasDecodedTrack(nextTrackId!) &&
+          !engineRef.current?.isLoadingTrack(nextTrackId!) &&
+          !engineRef.current?.hasFailedTrack(nextTrackId!);
+
+        if (trackChanged || cmdAdvanced || shouldLoadActive) {
           void syncTracksAndPlayback(msg.room);
         } else if (msg.room.queue.length > 0 && engineRef.current?.isUnlocked()) {
           // Ensure first track or newly added next track preloads
           const currentIdx = msg.room.queue.findIndex((t) => t.id === nextTrackId);
           const next = msg.room.queue[(currentIdx + 1) % msg.room.queue.length];
-          if (next && !engineRef.current.hasDecodedTrack(next.id)) {
+          if (
+            next &&
+            !engineRef.current.hasDecodedTrack(next.id) &&
+            !engineRef.current.isLoadingTrack(next.id) &&
+            !engineRef.current.hasFailedTrack(next.id)
+          ) {
             void engineRef.current.ensureTrackLoaded(next, true).catch(() => {});
           }
         }
@@ -361,6 +398,9 @@ export function useSyncBeatRoom() {
       }
 
       if (msg.type === 'playback:event') {
+        if (msg.playback.trackId) {
+          engineRef.current?.clearFailedTrack(msg.playback.trackId);
+        }
         setRoom((prev) => {
           if (!prev) return prev;
           if (msg.playback.commandSeq < prev.playback.commandSeq) return prev;

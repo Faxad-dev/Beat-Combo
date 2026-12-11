@@ -28,6 +28,7 @@ export class AudioSyncEngine {
   private clock: SyncClock;
   private buffers = new Map<string, DecodedEntry>();
   private loadingPromises = new Map<string, Promise<AudioBuffer>>();
+  private failedTrackIds = new Set<string>();
 
   private currentPlayback: PlaybackState = {
     status: 'stopped',
@@ -309,6 +310,22 @@ export class AudioSyncEngine {
     return this.buffers.has(trackId);
   }
 
+  isLoadingTrack(trackId: string): boolean {
+    return this.loadingPromises.has(trackId);
+  }
+
+  hasFailedTrack(trackId: string): boolean {
+    return this.failedTrackIds.has(trackId);
+  }
+
+  clearFailedTrack(trackId?: string): void {
+    if (trackId) {
+      this.failedTrackIds.delete(trackId);
+    } else {
+      this.failedTrackIds.clear();
+    }
+  }
+
   getTrackDurationSec(trackId: string): number {
     return this.buffers.get(trackId)?.buffer.duration || 0;
   }
@@ -323,6 +340,7 @@ export class AudioSyncEngine {
     this.stopActiveSource(0);
     this.playbackActive = false;
     this.lastAppliedSeq = -1;
+    this.failedTrackIds.clear();
     this.currentPlayback = {
       status: 'stopped',
       trackId: null,
@@ -448,12 +466,14 @@ export class AudioSyncEngine {
           buffer: decoded,
           lastUsedAt: Date.now(),
         });
+        this.failedTrackIds.delete(track.id);
 
         if (!backgroundPreload) {
           this.emitTelemetry({ status: 'ready', downloadProgress: 100, errorMessage: undefined });
         }
         return decoded;
       } catch (err) {
+        this.failedTrackIds.add(track.id);
         const msg =
           track.iosWarning
             ? 'This audio format (OGG/FLAC) is not supported on this device browser.'

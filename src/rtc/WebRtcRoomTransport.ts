@@ -24,9 +24,9 @@ const RTC_CONFIG: RTCConfiguration = {
   ],
 };
 
-const CHUNK_BYTES = 24 * 1024; // 24 KB SCTP-safe chunk size across Chrome & iOS Safari
-const MAX_BUFFERED_BYTES = 256 * 1024;
-const RELAY_CHUNK_BYTES = 450 * 1024; // 450 KB raw -> ~600 KB base64 JSON (< 4.5 MB Vercel limit)
+const CHUNK_BYTES = 16 * 1024; // 16 KB SCTP-safe chunk size across Chrome & iOS Safari
+const MAX_BUFFERED_BYTES = 128 * 1024;
+const RELAY_CHUNK_BYTES = 350 * 1024; // 350 KB raw -> ~467 KB base64 JSON (< 4.5 MB Vercel limit)
 
 function computeSyncQuality(latencyMs: number, driftMs: number, status: GuestStatus): SyncQuality {
   if (status === 'error' || status === 'out_of_sync') return 'poor';
@@ -58,7 +58,7 @@ function makeUuid(): string {
 function arrayBufferToBase64(buffer: ArrayBuffer): string {
   const bytes = new Uint8Array(buffer);
   let binary = '';
-  const sliceSize = 16_384;
+  const sliceSize = 4096;
   for (let i = 0; i < bytes.byteLength; i += sliceSize) {
     const slice = bytes.subarray(i, Math.min(bytes.byteLength, i + sliceSize));
     binary += String.fromCharCode(...slice);
@@ -105,6 +105,7 @@ async function sendChunkedArrayBuffer(
   dc.send(JSON.stringify(startMsg));
 
   const view = new Uint8Array(buffer);
+  let sentSinceYield = 0;
   for (let offset = 0; offset < view.byteLength; offset += CHUNK_BYTES) {
     if (dc.readyState !== 'open') {
       throw new Error('Audio DataChannel closed during transfer.');
@@ -127,6 +128,12 @@ async function sendChunkedArrayBuffer(
     }
     const slice = buffer.slice(offset, Math.min(view.byteLength, offset + CHUNK_BYTES));
     dc.send(slice);
+    sentSinceYield++;
+    // Periodically yield so WebRTC keepalives and UI rendering stay responsive on mobile/desktop
+    if (sentSinceYield >= 12) {
+      sentSinceYield = 0;
+      await new Promise<void>((resolve) => setTimeout(resolve, 4));
+    }
   }
 
   if (dc.readyState === 'open') {
@@ -224,6 +231,7 @@ export class WebRtcHostEngine {
   private relayPushChain: Promise<void> = Promise.resolve();
   private relayUploadChain: Promise<void> = Promise.resolve();
   private relayLastTrackPushAt = new Map<string, number>();
+  private statusBroadcastTimer: ReturnType<typeof setTimeout> | null = null;
 
   private onServerMessage: (msg: ServerMessage) => void;
   private onFatalError: (code: string, message: string) => void;
@@ -692,13 +700,23 @@ export class WebRtcHostEngine {
       const parts: Uint8Array[] = [];
       let totalLen = 0;
       for (let i = 0; i < msg.totalChunks; i++) {
-        const res = await fetch(
-          `/api/rtc?route=upload_chunk&code=${encodeURIComponent(this.code)}&uploadId=${encodeURIComponent(msg.uploadId)}&index=${i}`
-        );
-        if (!res.ok) throw new Error('Failed to fetch relay upload chunk.');
-        const data = (await res.json()) as { dataB64?: string };
-        if (!data.dataB64) throw new Error('Missing chunk data.');
-        const bytes = base64ToUint8Array(data.dataB64);
+        slot.lastSeenAt = Date.now();
+        let chunkDataB64: string | undefined;
+        for (let attempt = 0; attempt < 3; attempt++) {
+          const res = await fetch(
+            `/api/rtc?route=upload_chunk&code=${encodeURIComponent(this.code)}&uploadId=${encodeURIComponent(msg.uploadId)}&index=${i}`
+          );
+          if (res.ok) {
+            const data = (await res.json()) as { dataB64?: string };
+            if (data.dataB64) {
+              chunkDataB64 = data.dataB64;
+              break;
+            }
+          }
+          await new Promise((r) => setTimeout(r, 300));
+        }
+        if (!chunkDataB64) throw new Error('Missing chunk data.');
+        const bytes = base64ToUint8Array(chunkDataB64);
         parts.push(bytes);
         totalLen += bytes.byteLength;
       }
@@ -708,6 +726,7 @@ export class WebRtcHostEngine {
         merged.set(p, offset);
         offset += p.byteLength;
       }
+      slot.lastSeenAt = Date.now();
       this.addTrackForUser(guest.info.name, msg.meta, merged.buffer);
     } catch {
       // ignore failed relay upload
@@ -825,6 +844,7 @@ export class WebRtcHostEngine {
   }
 
   private async handlePeerAudioMessage(slot: PeerSlot, raw: unknown): Promise<void> {
+    slot.lastSeenAt = Date.now();
     if (typeof raw === 'string') {
       try {
         const msg = JSON.parse(raw) as {
@@ -967,7 +987,7 @@ export class WebRtcHostEngine {
       guest.info.manualOffsetMs = manualOffset;
       guest.info.audioUnlocked = Boolean(msg.audioUnlocked);
       guest.info.syncQuality = computeSyncQuality(latency, drift, nextStatus);
-      this.broadcastState();
+      this.scheduleStatusBroadcast();
       return;
     }
 
@@ -1329,7 +1349,21 @@ export class WebRtcHostEngine {
     }
   }
 
+  private scheduleStatusBroadcast(): void {
+    if (this.disposed || this.statusBroadcastTimer) return;
+    this.statusBroadcastTimer = setTimeout(() => {
+      this.statusBroadcastTimer = null;
+      if (!this.disposed) {
+        this.broadcastState();
+      }
+    }, 150);
+  }
+
   private broadcastState(): void {
+    if (this.statusBroadcastTimer) {
+      clearTimeout(this.statusBroadcastTimer);
+      this.statusBroadcastTimer = null;
+    }
     this.broadcast({
       type: 'room:state',
       seq: this.seq++,
@@ -1352,6 +1386,7 @@ export class WebRtcHostEngine {
     if (this.disposed) return;
     this.disposed = true;
     if (this.pollTimer) clearTimeout(this.pollTimer);
+    if (this.statusBroadcastTimer) clearTimeout(this.statusBroadcastTimer);
     this.clearAdvanceTimer();
     for (const slot of this.peers.values()) {
       this.sendToPeer(slot, { type: 'room:closed', seq: this.seq++, reason });
@@ -1721,14 +1756,21 @@ export class WebRtcGuestTransport {
       });
       if (res.status === 404 && this.transportMode === 'relay') {
         this.consecutivePollNotFound++;
-        if (this.consecutivePollNotFound >= 4) {
-          this.onServerMessage({
-            type: 'room:closed',
-            seq: 0,
-            reason: `Room "${this.code}" ended or host went offline.`,
-          });
-          this.dispose();
-          return;
+        if (this.consecutivePollNotFound >= 14) {
+          const metaRes = await fetch(`/api/rooms/${encodeURIComponent(this.code)}/meta`).catch(
+            () => null
+          );
+          if (metaRes && metaRes.ok) {
+            this.consecutivePollNotFound = 0;
+          } else {
+            this.onServerMessage({
+              type: 'room:closed',
+              seq: 0,
+              reason: `Room "${this.code}" ended or host went offline.`,
+            });
+            this.dispose();
+            return;
+          }
         }
       } else if (res.ok) {
         this.consecutivePollNotFound = 0;
@@ -1952,19 +1994,34 @@ export class WebRtcGuestTransport {
           i * RELAY_CHUNK_BYTES,
           Math.min(totalBytes, (i + 1) * RELAY_CHUNK_BYTES)
         );
-        const res = await fetch('/api/rtc', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            action: 'relay:upload_chunk',
-            code: this.code,
-            uploadId,
-            chunkIndex: i,
-            totalChunks,
-            dataB64: arrayBufferToBase64(slice),
-          }),
-        });
-        if (!res.ok) throw new Error('Failed to upload track chunk via relay.');
+        const dataB64 = arrayBufferToBase64(slice);
+        let uploaded = false;
+        for (let attempt = 0; attempt < 3; attempt++) {
+          if (this.disposed) throw new Error('Disconnected.');
+          try {
+            const res = await fetch('/api/rtc', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({
+                action: 'relay:upload_chunk',
+                code: this.code,
+                uploadId,
+                chunkIndex: i,
+                totalChunks,
+                dataB64,
+              }),
+            });
+            if (res.ok) {
+              uploaded = true;
+              break;
+            }
+          } catch {
+            // retry
+          }
+          await new Promise((r) => setTimeout(r, 450));
+        }
+        if (!uploaded) throw new Error('Failed to upload track chunk via relay.');
+        await new Promise((r) => setTimeout(r, 12));
       }
       const ok = await this.sendRelayControl({
         type: 'relay:upload_complete',

@@ -97,7 +97,7 @@ export async function extractAudioMetadata(file: File): Promise<ParsedAudioMeta>
   }
 
   try {
-    const metadata = await parseBlob(file, { duration: true, skipPostHeaders: false });
+    const metadata = await parseBlob(file, { duration: false, skipPostHeaders: true });
     const title = metadata.common.title?.trim() || fallbackTitle;
     const artist = metadata.common.artist?.trim() || fallbackArtist;
     const album = metadata.common.album?.trim() || '';
