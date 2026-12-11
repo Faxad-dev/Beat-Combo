@@ -1,4 +1,5 @@
 import type { GuestStatus, PlaybackState, TrackMetadata } from '../shared/protocol.ts';
+import { getApiUrl } from '../lib/backendUrl.ts';
 import type { SyncClock } from './SyncClock.ts';
 
 const CALIBRATION_STORAGE_KEY = 'syncbeat_manual_offset_ms';
@@ -57,6 +58,9 @@ export class AudioSyncEngine {
 
   private onTelemetry: (t: EngineTelemetry) => void;
   private onNeedResync: () => void;
+  private trackDataResolver:
+    | ((track: TrackMetadata, onProgress: (pct: number) => void) => Promise<ArrayBuffer>)
+    | null = null;
   private latestTelemetry: EngineTelemetry = {
     status: 'connecting',
     downloadProgress: 0,
@@ -110,6 +114,14 @@ export class AudioSyncEngine {
       });
     }
   };
+
+  setTrackDataResolver(
+    resolver:
+      | ((track: TrackMetadata, onProgress: (pct: number) => void) => Promise<ArrayBuffer>)
+      | null
+  ): void {
+    this.trackDataResolver = resolver;
+  }
 
   private emitTelemetry(partial: Partial<EngineTelemetry>): void {
     this.latestTelemetry = { ...this.latestTelemetry, ...partial };
@@ -342,45 +354,62 @@ export class AudioSyncEngine {
           this.emitTelemetry({ status: 'downloading', downloadProgress: 0, errorMessage: undefined });
         }
 
-        const response = await fetch(track.downloadUrl);
-        if (!response.ok) {
-          throw new Error(`HTTP ${response.status} downloading track`);
-        }
-
-        const totalBytes = Number(response.headers.get('content-length')) || track.sizeBytes || 0;
         let arrayBuffer: ArrayBuffer;
 
-        if (response.body && typeof response.body.getReader === 'function') {
-          const reader = response.body.getReader();
-          const chunks: Uint8Array[] = [];
-          let received = 0;
+        if (this.trackDataResolver || track.downloadUrl.startsWith('rtc://')) {
+          if (!this.trackDataResolver) {
+            throw new Error('Peer audio transport is not connected.');
+          }
           let lastPct = -1;
+          arrayBuffer = await this.trackDataResolver(track, (pct) => {
+            if (!backgroundPreload) {
+              const clamped = Math.min(100, Math.max(0, Math.round(pct)));
+              if (clamped >= lastPct + 4 || clamped >= 99) {
+                lastPct = clamped;
+                this.emitTelemetry({ status: 'downloading', downloadProgress: clamped });
+              }
+            }
+          });
+        } else {
+          const response = await fetch(getApiUrl(track.downloadUrl));
+          if (!response.ok) {
+            throw new Error(`HTTP ${response.status} downloading track`);
+          }
 
-          while (true) {
-            const { done, value } = await reader.read();
-            if (done) break;
-            if (value) {
-              chunks.push(value);
-              received += value.byteLength;
-              if (!backgroundPreload && totalBytes > 0) {
-                const pct = Math.min(99, Math.round((received / totalBytes) * 100));
-                if (pct >= lastPct + 4 || pct === 99) {
-                  lastPct = pct;
-                  this.emitTelemetry({ status: 'downloading', downloadProgress: pct });
+          const totalBytes = Number(response.headers.get('content-length')) || track.sizeBytes || 0;
+
+          if (response.body && typeof response.body.getReader === 'function') {
+            const reader = response.body.getReader();
+            const chunks: Uint8Array[] = [];
+            let received = 0;
+            let lastPct = -1;
+
+            while (true) {
+              const { done, value } = await reader.read();
+              if (done) break;
+              if (value) {
+                chunks.push(value);
+                received += value.byteLength;
+                if (!backgroundPreload && totalBytes > 0) {
+                  const pct = Math.min(99, Math.round((received / totalBytes) * 100));
+                  if (pct >= lastPct + 4 || pct === 99) {
+                    lastPct = pct;
+                    this.emitTelemetry({ status: 'downloading', downloadProgress: pct });
+                  }
                 }
               }
             }
-          }
 
-          const merged = new Uint8Array(received);
-          let offset = 0;
-          for (const chunk of chunks) {
-            merged.set(chunk, offset);
-            offset += chunk.byteLength;
+            const merged = new Uint8Array(received);
+            let offset = 0;
+            for (const chunk of chunks) {
+              merged.set(chunk, offset);
+              offset += chunk.byteLength;
+            }
+            arrayBuffer = merged.buffer;
+          } else {
+            arrayBuffer = await response.arrayBuffer();
           }
-          arrayBuffer = merged.buffer;
-        } else {
-          arrayBuffer = await response.arrayBuffer();
         }
 
         if (!backgroundPreload) {

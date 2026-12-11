@@ -11,6 +11,8 @@ import type {
   TrackMetadata,
 } from '../shared/protocol.ts';
 import { extractAudioMetadata, isSupportedAudioFile } from '../utils/id3Parser.ts';
+import { getApiUrl, getBackendBaseUrl, getWsUrl } from '../lib/backendUrl.ts';
+import { WebRtcGuestTransport, WebRtcHostEngine } from '../rtc/WebRtcRoomTransport.ts';
 import { updateMediaSession } from '../utils/mediaSession.ts';
 import { WakeLockController } from '../utils/wakeLock.ts';
 
@@ -48,6 +50,9 @@ export function useSyncBeatRoom() {
   const [uploadError, setUploadError] = useState<string | null>(null);
 
   const wsRef = useRef<WebSocket | null>(null);
+  const rtcHostRef = useRef<WebRtcHostEngine | null>(null);
+  const rtcGuestRef = useRef<WebRtcGuestTransport | null>(null);
+  const transportModeRef = useRef<'ws' | 'vercel-rtc' | null>(null);
   const outSeqRef = useRef(1);
   const lastRoomSeqRef = useRef(-1);
   const reconnectAttemptRef = useRef(0);
@@ -85,6 +90,13 @@ export function useSyncBeatRoom() {
   });
 
   const sendRaw = useCallback((payload: ClientMessagePayload) => {
+    if (rtcHostRef.current) {
+      rtcHostRef.current.sendFromHost(payload);
+      return true;
+    }
+    if (rtcGuestRef.current) {
+      return rtcGuestRef.current.sendMessage(payload);
+    }
     const ws = wsRef.current;
     if (!ws || ws.readyState !== WebSocket.OPEN) return false;
     const msg = { ...payload, seq: outSeqRef.current++ };
@@ -112,13 +124,13 @@ export function useSyncBeatRoom() {
     (sampleCount: number, intervalMs = 60) => {
       let sent = 0;
       const fire = () => {
-        if (!wsRef.current || wsRef.current.readyState !== WebSocket.OPEN) return;
         const probe = clockRef.current!.createProbe();
-        sendRaw({
+        const ok = sendRaw({
           type: 'sync:ping',
           probeId: probe.probeId,
           clientSendTime: probe.clientSendTime,
         });
+        if (!ok) return;
         sent++;
         if (sent < sampleCount) {
           setTimeout(fire, intervalMs);
@@ -147,6 +159,31 @@ export function useSyncBeatRoom() {
     );
   }
 
+  const teardownTransports = useCallback(() => {
+    if (reconnectTimerRef.current) {
+      clearTimeout(reconnectTimerRef.current);
+      reconnectTimerRef.current = null;
+    }
+    if (bgSyncIntervalRef.current) {
+      clearInterval(bgSyncIntervalRef.current);
+      bgSyncIntervalRef.current = null;
+    }
+    if (wsRef.current) {
+      wsRef.current.onclose = null;
+      wsRef.current.close(1000, 'Reset');
+      wsRef.current = null;
+    }
+    if (rtcHostRef.current) {
+      rtcHostRef.current.dispose('Host closed the session.');
+      rtcHostRef.current = null;
+    }
+    if (rtcGuestRef.current) {
+      rtcGuestRef.current.dispose();
+      rtcGuestRef.current = null;
+    }
+    engineRef.current?.setTrackDataResolver(null);
+  }, []);
+
   useEffect(() => {
     intentLeaveRef.current = false;
     const engine = engineRef.current!;
@@ -156,17 +193,13 @@ export function useSyncBeatRoom() {
 
     return () => {
       intentLeaveRef.current = true;
-      if (reconnectTimerRef.current) clearTimeout(reconnectTimerRef.current);
-      if (bgSyncIntervalRef.current) clearInterval(bgSyncIntervalRef.current);
-      if (wsRef.current) {
-        wsRef.current.close(1000, 'Unmount');
-      }
+      teardownTransports();
       engine.dispose();
       engineRef.current = null;
       wakeLockRef.current?.dispose();
       wakeLockRef.current = null;
     };
-  }, []);
+  }, [teardownTransports]);
 
   const showToast = useCallback((msg: string) => {
     setToast(msg);
@@ -288,6 +321,12 @@ export function useSyncBeatRoom() {
         runClockSyncBurst(18, 55);
         pushStatusUpdate();
 
+        if (bgSyncIntervalRef.current) clearInterval(bgSyncIntervalRef.current);
+        bgSyncIntervalRef.current = setInterval(() => {
+          runClockSyncBurst(5, 70);
+          pushStatusUpdate();
+        }, 5000);
+
         // Download & sync current playback once audio is unlocked
         void syncTracksAndPlayback(msg.room);
         return;
@@ -339,14 +378,104 @@ export function useSyncBeatRoom() {
     [pushStatusUpdate, runClockSyncBurst, showToast, syncTracksAndPlayback]
   );
 
+  const handleServerMessageRef = useRef(handleServerMessage);
+  handleServerMessageRef.current = handleServerMessage;
+
+  const detectTransportMode = useCallback(async (): Promise<'ws' | 'vercel-rtc'> => {
+    if (getBackendBaseUrl()) {
+      transportModeRef.current = 'ws';
+      return 'ws';
+    }
+    if (transportModeRef.current) return transportModeRef.current;
+    try {
+      const res = await fetch(getApiUrl('/api/health'), { cache: 'no-store' });
+      if (res.ok) {
+        const data = (await res.json()) as { mode?: string };
+        if (data.mode === 'vercel-rtc') {
+          transportModeRef.current = 'vercel-rtc';
+          return 'vercel-rtc';
+        }
+      }
+    } catch {
+      // fall back to ws
+    }
+    transportModeRef.current = 'ws';
+    return 'ws';
+  }, []);
+
+  const connectRtcGuest = useCallback(
+    (code: string, displayName: string, existingClientId?: string) => {
+      if (rtcGuestRef.current) {
+        rtcGuestRef.current.dispose();
+        rtcGuestRef.current = null;
+      }
+      const guest = new WebRtcGuestTransport(
+        code,
+        displayName,
+        existingClientId,
+        (msg) => handleServerMessageRef.current(msg),
+        () => {
+          if (bgSyncIntervalRef.current) {
+            clearInterval(bgSyncIntervalRef.current);
+            bgSyncIntervalRef.current = null;
+          }
+          if (intentLeaveRef.current) {
+            setConnectionState('idle');
+            return;
+          }
+          const attempt = reconnectAttemptRef.current++;
+          if (!roomRef.current || attempt >= 3) {
+            intentLeaveRef.current = true;
+            sessionRef.current = null;
+            rtcGuestRef.current?.dispose();
+            rtcGuestRef.current = null;
+            engineRef.current?.setTrackDataResolver(null);
+            setConnectionState('idle');
+            setError({
+              code: 'RTC_DISCONNECTED',
+              message: 'Lost peer connection to the host device. Check that the host room is still open.',
+            });
+            return;
+          }
+          setConnectionState('reconnecting');
+          const delayMs = Math.min(8000, 800 * Math.pow(2, attempt));
+          if (reconnectTimerRef.current) clearTimeout(reconnectTimerRef.current);
+          reconnectTimerRef.current = setTimeout(() => {
+            if (!intentLeaveRef.current && sessionRef.current?.code) {
+              connectRtcGuest(
+                sessionRef.current.code,
+                sessionRef.current.displayName,
+                sessionRef.current.clientId
+              );
+            }
+          }, delayMs);
+        }
+      );
+
+      rtcGuestRef.current = guest;
+      engineRef.current?.setTrackDataResolver((track, onProgress) =>
+        guest.fetchTrackBuffer(track, onProgress)
+      );
+      void guest.connect().catch((err) => {
+        if (intentLeaveRef.current) return;
+        intentLeaveRef.current = true;
+        setConnectionState('idle');
+        setError({
+          code: 'RTC_CONNECT_FAILED',
+          message: err instanceof Error ? err.message : 'Failed to establish peer audio connection.',
+        });
+      });
+    },
+    []
+  );
+
   const openSocket = useCallback(() => {
     if (wsRef.current) {
       wsRef.current.onclose = null;
       wsRef.current.close();
     }
 
-    const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-    const wsUrl = `${protocol}//${window.location.host}/ws`;
+    const wsUrl = getWsUrl();
     const ws = new WebSocket(wsUrl);
     wsRef.current = ws;
 
@@ -363,13 +492,6 @@ export function useSyncBeatRoom() {
           clientId: sess.clientId,
         });
       }
-
-      if (bgSyncIntervalRef.current) clearInterval(bgSyncIntervalRef.current);
-      // Continuous background re-sync every 5 seconds
-      bgSyncIntervalRef.current = setInterval(() => {
-        runClockSyncBurst(5, 70);
-        pushStatusUpdate();
-      }, 5000);
     };
 
     ws.onmessage = (event) => {
@@ -403,7 +525,7 @@ export function useSyncBeatRoom() {
         setError({
           code: 'WS_UNAVAILABLE',
           message:
-            'Could not connect to the SyncBeat WebSocket server (/ws). Ensure the Node server (server.ts) is running — static-only hosts like Vercel cannot run WebSockets or file uploads.',
+            'Could not connect to the SyncBeat server. Refresh the page and try again.',
         });
         return;
       }
@@ -416,7 +538,7 @@ export function useSyncBeatRoom() {
         }
       }, delayMs);
     };
-  }, [handleServerMessage, pushStatusUpdate, runClockSyncBurst, sendRaw]);
+  }, [handleServerMessage, sendRaw]);
 
   const createRoom = useCallback(
     (displayName: string) => {
@@ -426,17 +548,47 @@ export function useSyncBeatRoom() {
       setError(null);
       setAudioGateDismissed(false);
       setConnectionState('connecting');
+      teardownTransports();
       clockRef.current?.reset();
       engineRef.current?.resetSession();
-      // Trigger AudioContext unlock synchronously inside user click without blocking WS open
+      // Trigger AudioContext unlock synchronously inside user click without blocking connection setup
       void engineRef.current?.unlock();
+      const cleanName = displayName.trim() || 'Host';
       sessionRef.current = {
         mode: 'create',
-        displayName: displayName.trim() || 'Host',
+        displayName: cleanName,
       };
-      openSocket();
+
+      void (async () => {
+        const mode = await detectTransportMode();
+        if (intentLeaveRef.current) return;
+        if (mode === 'vercel-rtc') {
+          const host = new WebRtcHostEngine(
+            cleanName,
+            (msg) => handleServerMessageRef.current(msg),
+            (code, message) => {
+              intentLeaveRef.current = true;
+              rtcHostRef.current = null;
+              engineRef.current?.setTrackDataResolver(null);
+              setError({ code, message });
+              setConnectionState('idle');
+            }
+          );
+          rtcHostRef.current = host;
+          engineRef.current?.setTrackDataResolver(async (track, onProgress) => {
+            const buf = host.getTrackBuffer(track.id);
+            if (!buf) throw new Error('Track audio buffer is not available on host.');
+            onProgress(100);
+            return buf;
+          });
+          await host.start();
+        } else {
+          engineRef.current?.setTrackDataResolver(null);
+          openSocket();
+        }
+      })();
     },
-    [openSocket]
+    [detectTransportMode, openSocket, teardownTransports]
   );
 
   const joinRoom = useCallback(
@@ -452,28 +604,35 @@ export function useSyncBeatRoom() {
         return;
       }
       setConnectionState('connecting');
+      teardownTransports();
       clockRef.current?.reset();
       engineRef.current?.resetSession();
       void engineRef.current?.unlock();
+      const cleanName = displayName.trim() || 'Guest';
       sessionRef.current = {
         mode: 'join',
         code: cleanCode,
-        displayName: displayName.trim() || 'Guest',
+        displayName: cleanName,
       };
-      openSocket();
+
+      void (async () => {
+        const mode = await detectTransportMode();
+        if (intentLeaveRef.current) return;
+        if (mode === 'vercel-rtc') {
+          connectRtcGuest(cleanCode, cleanName);
+        } else {
+          engineRef.current?.setTrackDataResolver(null);
+          openSocket();
+        }
+      })();
     },
-    [openSocket]
+    [connectRtcGuest, detectTransportMode, openSocket, teardownTransports]
   );
 
   const leaveRoom = useCallback(() => {
     intentLeaveRef.current = true;
-    if (reconnectTimerRef.current) clearTimeout(reconnectTimerRef.current);
-    if (bgSyncIntervalRef.current) clearInterval(bgSyncIntervalRef.current);
+    teardownTransports();
     engineRef.current?.resetSession();
-    if (wsRef.current) {
-      wsRef.current.close(1000, 'Left room');
-      wsRef.current = null;
-    }
     sessionRef.current = null;
     setRoom(null);
     setClientId(null);
@@ -487,7 +646,7 @@ export function useSyncBeatRoom() {
       url.searchParams.delete('room');
       window.history.replaceState({}, '', url.toString());
     }
-  }, []);
+  }, [teardownTransports]);
 
   const unlockAudio = useCallback(async () => {
     const ok = await engineRef.current?.unlock();
@@ -600,6 +759,29 @@ export function useSyncBeatRoom() {
           lrcContent = await lrcFile.text();
         }
 
+        if (rtcHostRef.current || rtcGuestRef.current) {
+          const arrayBuffer = await file.arrayBuffer();
+          const trackMeta = {
+            title: meta.title,
+            artist: meta.artist,
+            album: meta.album,
+            durationSec: meta.durationSec || 0,
+            fileName: file.name,
+            mimeType: file.type || 'audio/mpeg',
+            sizeBytes: file.size,
+            coverDataUrl: meta.coverDataUrl,
+            lrcContent,
+            iosWarning: fmt.iosWarning,
+          };
+          if (rtcHostRef.current) {
+            rtcHostRef.current.addLocalTrack(trackMeta, arrayBuffer);
+          } else if (rtcGuestRef.current) {
+            await rtcGuestRef.current.uploadTrackBuffer(trackMeta, arrayBuffer);
+          }
+          showToast(`Added "${meta.title}" to queue`);
+          return;
+        }
+
         const form = new FormData();
         form.append('audio', file);
         form.append('title', meta.title);
@@ -609,7 +791,7 @@ export function useSyncBeatRoom() {
         if (meta.coverDataUrl) form.append('coverDataUrl', meta.coverDataUrl);
         if (lrcContent) form.append('lrcContent', lrcContent);
 
-        const res = await fetch(`/api/rooms/${roomRef.current.code}/upload`, {
+        const res = await fetch(getApiUrl(`/api/rooms/${roomRef.current.code}/upload`), {
           method: 'POST',
           headers: {
             'x-client-id': clientId,

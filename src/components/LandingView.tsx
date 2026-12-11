@@ -2,6 +2,7 @@ import React, { useEffect, useRef, useState } from 'react';
 import { Bookmark, Cloud, Disc3, LogIn, LogOut, Radio, Smartphone, Trash2, Wifi } from 'lucide-react';
 import { useFirebaseAuth } from '../contexts/FirebaseAuthContext.tsx';
 import type { SyncBeatError } from '../hooks/useSyncBeatRoom.ts';
+import { getApiUrl } from '../lib/backendUrl.ts';
 import { BLUEPRINT_CONSTRAINTS } from '../lib/firestoreSyncBeat.ts';
 
 interface LandingViewProps {
@@ -89,7 +90,7 @@ export const LandingView: React.FC<LandingViewProps> = ({
 
     let cancelled = false;
     setMetaCheck({ checking: true });
-    fetch(`/api/rooms/${clean}/meta`)
+    fetch(getApiUrl(`/api/rooms/${clean}/meta`))
       .then(async (res) => {
         const data = (await res.json()) as {
           exists?: boolean;

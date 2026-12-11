@@ -69,6 +69,37 @@ app.set('trust proxy', MODE === 'cloud' ? 1 : false);
 app.disable('x-powered-by');
 app.use(express.json({ limit: '1mb' }));
 
+const configuredOrigins = (process.env.CORS_ORIGIN || '')
+  .split(',')
+  .map((s) => s.trim())
+  .filter(Boolean);
+
+app.use((req, res, next) => {
+  const origin = req.headers.origin;
+  if (origin) {
+    const allowOrigin =
+      configuredOrigins.length === 0
+        ? '*'
+        : configuredOrigins.includes(origin)
+          ? origin
+          : '';
+    if (allowOrigin) {
+      res.setHeader('Access-Control-Allow-Origin', allowOrigin);
+      res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
+      res.setHeader('Access-Control-Allow-Headers', 'Content-Type, x-client-id, Range');
+      res.setHeader('Access-Control-Expose-Headers', 'Content-Length, Content-Range, Accept-Ranges');
+      if (allowOrigin !== '*') {
+        res.setHeader('Vary', 'Origin');
+      }
+    }
+  }
+  if (req.method === 'OPTIONS') {
+    res.sendStatus(204);
+    return;
+  }
+  next();
+});
+
 const apiLimiter = createRateLimiter(60_000, 240);
 const uploadLimiter = createRateLimiter(5 * 60_000, 40);
 

@@ -1,0 +1,15 @@
+services:
+  - type: web
+    name: syncbeat-server
+    runtime: node
+    plan: free
+    buildCommand: npm install && npm run build
+    startCommand: NODE_ENV=production node server.ts
+    healthCheckPath: /api/health
+    envVars:
+      - key: SYNCBEAT_MODE
+        value: cloud
+      - key: MAX_FILE_SIZE_MB
+        value: "30"
+      - key: MAX_GUESTS_PER_ROOM
+        value: "20"

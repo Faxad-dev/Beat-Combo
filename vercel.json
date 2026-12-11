@@ -1,0 +1,13 @@
+{
+  "$schema": "https://openapi.vercel.sh/vercel.json",
+  "rewrites": [
+    {
+      "source": "/api/health",
+      "destination": "/api/rtc?route=health"
+    },
+    {
+      "source": "/api/rooms/:code/meta",
+      "destination": "/api/rtc?route=meta&code=:code"
+    }
+  ]
+}
