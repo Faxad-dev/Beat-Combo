@@ -12,13 +12,21 @@ import type {
 } from '../shared/protocol.ts';
 
 const RTC_CONFIG: RTCConfiguration = {
+  iceCandidatePoolSize: 2,
   iceServers: [
-    { urls: ['stun:stun.l.google.com:19302', 'stun:stun1.l.google.com:19302'] },
+    {
+      urls: [
+        'stun:stun.l.google.com:19302',
+        'stun:stun1.l.google.com:19302',
+        'stun:stun.cloudflare.com:3478',
+      ],
+    },
   ],
 };
 
 const CHUNK_BYTES = 24 * 1024; // 24 KB SCTP-safe chunk size across Chrome & iOS Safari
 const MAX_BUFFERED_BYTES = 256 * 1024;
+const RELAY_CHUNK_BYTES = 450 * 1024; // 450 KB raw -> ~600 KB base64 JSON (< 4.5 MB Vercel limit)
 
 function computeSyncQuality(latencyMs: number, driftMs: number, status: GuestStatus): SyncQuality {
   if (status === 'error' || status === 'out_of_sync') return 'poor';
@@ -47,7 +55,27 @@ function makeUuid(): string {
   return `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
 }
 
-async function waitForIceGathering(pc: RTCPeerConnection, maxWaitMs = 550): Promise<void> {
+function arrayBufferToBase64(buffer: ArrayBuffer): string {
+  const bytes = new Uint8Array(buffer);
+  let binary = '';
+  const sliceSize = 16_384;
+  for (let i = 0; i < bytes.byteLength; i += sliceSize) {
+    const slice = bytes.subarray(i, Math.min(bytes.byteLength, i + sliceSize));
+    binary += String.fromCharCode(...slice);
+  }
+  return btoa(binary);
+}
+
+function base64ToUint8Array(b64: string): Uint8Array {
+  const binary = atob(b64);
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i++) {
+    bytes[i] = binary.charCodeAt(i);
+  }
+  return bytes;
+}
+
+async function waitForIceGathering(pc: RTCPeerConnection, maxWaitMs = 1100): Promise<void> {
   if (pc.iceGatheringState === 'complete') return;
   await new Promise<void>((resolve) => {
     const timer = setTimeout(() => {
@@ -122,7 +150,9 @@ async function toArrayBuffer(data: unknown): Promise<ArrayBuffer | null> {
 interface PeerSlot {
   guestId: string;
   clientId: string | null;
-  pc: RTCPeerConnection;
+  isRelay: boolean;
+  lastSeenAt: number;
+  pc: RTCPeerConnection | null;
   controlDc: RTCDataChannel | null;
   audioDc: RTCDataChannel | null;
   pendingIce: RTCIceCandidateInit[];
@@ -138,6 +168,14 @@ interface HostGuestEntry {
   info: GuestInfo;
   peerGuestId: string | null;
   lastCommandAt: number;
+}
+
+interface RelayUploadCompleteMsg {
+  type: 'relay:upload_complete';
+  seq?: number;
+  uploadId: string;
+  totalChunks: number;
+  meta: Omit<TrackMetadata, 'id' | 'addedBy' | 'addedAt' | 'downloadUrl'>;
 }
 
 export class WebRtcHostEngine {
@@ -176,6 +214,17 @@ export class WebRtcHostEngine {
   private disposed = false;
   private outSeq = 1;
 
+  // Clock offset relative to Vercel serverless clock for fast relay:ping responses
+  private clockSamples: Array<{ rtt: number; offset: number }> = [];
+  private hostClockOffsetMs = 0;
+
+  // Queued relay outbox & track uploads so Lambda concurrency stays sequential
+  private relayOutbox: Array<{ guestId: string; payload: ServerMessage }> = [];
+  private relayFlushScheduled = false;
+  private relayPushChain: Promise<void> = Promise.resolve();
+  private relayUploadChain: Promise<void> = Promise.resolve();
+  private relayLastTrackPushAt = new Map<string, number>();
+
   private onServerMessage: (msg: ServerMessage) => void;
   private onFatalError: (code: string, message: string) => void;
 
@@ -207,24 +256,46 @@ export class WebRtcHostEngine {
     });
   }
 
+  private recordServerTimeSample(t0: number, t1: number, serverTime?: number): void {
+    if (typeof serverTime !== 'number' || !Number.isFinite(serverTime)) return;
+    const rtt = Math.max(0, t1 - t0);
+    if (rtt > 1500) return;
+    const offset = serverTime - (t0 + rtt / 2);
+    this.clockSamples.push({ rtt, offset });
+    if (this.clockSamples.length > 10) {
+      this.clockSamples.shift();
+    }
+    const sorted = [...this.clockSamples].sort((a, b) => a.rtt - b.rtt);
+    const keep = sorted.slice(0, Math.min(4, sorted.length));
+    const mids = keep.map((s) => s.offset).sort((a, b) => a - b);
+    const mid = mids[Math.floor(mids.length / 2)];
+    if (typeof mid === 'number' && Number.isFinite(mid)) {
+      this.hostClockOffsetMs = Math.round(mid);
+    }
+  }
+
   async start(): Promise<void> {
     try {
+      const t0 = Date.now();
       const res = await fetch('/api/rtc', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ action: 'host:register' }),
       });
+      const t1 = Date.now();
       const data = (await res.json()) as {
         ok?: boolean;
         code?: string;
         hostSecret?: string;
+        serverTime?: number;
         error?: string;
       };
       if (!res.ok || !data.ok || !data.code || !data.hostSecret) {
-        throw new Error(data.error || 'Could not register WebRTC room on Vercel.');
+        throw new Error(data.error || 'Could not register room on Vercel.');
       }
       if (this.disposed) return;
 
+      this.recordServerTimeSample(t0, t1, data.serverTime);
       this.code = data.code;
       this.hostSecret = data.hostSecret;
 
@@ -236,11 +307,11 @@ export class WebRtcHostEngine {
         room: this.toSnapshot(),
       });
 
-      this.schedulePoll(300);
+      this.schedulePoll(250);
     } catch (err) {
       this.onFatalError(
         'RTC_INIT_FAILED',
-        err instanceof Error ? err.message : 'Failed to initialize Vercel WebRTC room.'
+        err instanceof Error ? err.message : 'Failed to initialize room on Vercel.'
       );
     }
   }
@@ -257,13 +328,24 @@ export class WebRtcHostEngine {
     return this.audioFiles.get(trackId) || null;
   }
 
-  addLocalTrack(metaInput: Omit<TrackMetadata, 'id' | 'addedBy' | 'addedAt' | 'downloadUrl'>, buffer: ArrayBuffer): TrackMetadata {
-    const trackId = makeUuid();
+  addLocalTrack(
+    metaInput: Omit<TrackMetadata, 'id' | 'addedBy' | 'addedAt' | 'downloadUrl'>,
+    buffer: ArrayBuffer
+  ): TrackMetadata {
     const hostGuest = this.guests.get(this.hostClientId);
+    return this.addTrackForUser(hostGuest?.info.name || 'Host', metaInput, buffer);
+  }
+
+  private addTrackForUser(
+    addedBy: string,
+    metaInput: Omit<TrackMetadata, 'id' | 'addedBy' | 'addedAt' | 'downloadUrl'>,
+    buffer: ArrayBuffer
+  ): TrackMetadata {
+    const trackId = makeUuid();
     const meta: TrackMetadata = {
       ...metaInput,
       id: trackId,
-      addedBy: hostGuest?.info.name || 'Host',
+      addedBy,
       addedAt: Date.now(),
       downloadUrl: `rtc://${this.code}/${trackId}`,
     };
@@ -283,7 +365,14 @@ export class WebRtcHostEngine {
     this.handleClientMessage(this.hostClientId, msg);
   }
 
-  private schedulePoll(delayMs = 900): void {
+  private hasActiveRelayPeers(): boolean {
+    for (const slot of this.peers.values()) {
+      if (slot.isRelay) return true;
+    }
+    return false;
+  }
+
+  private schedulePoll(delayMs = 750): void {
     if (this.disposed) return;
     if (this.pollTimer) clearTimeout(this.pollTimer);
     this.pollTimer = setTimeout(() => void this.pollSignals(), delayMs);
@@ -292,6 +381,15 @@ export class WebRtcHostEngine {
   private async pollSignals(): Promise<void> {
     if (this.disposed || !this.code || !this.hostSecret) return;
     try {
+      // Prune stale relay peers that silently closed their browser tab (> 35s without heartbeat/status)
+      const now = Date.now();
+      for (const slot of Array.from(this.peers.values())) {
+        if (slot.isRelay && now - slot.lastSeenAt > 35_000) {
+          this.cleanupPeer(slot.guestId);
+        }
+      }
+
+      const t0 = Date.now();
       const res = await fetch('/api/rtc', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -299,6 +397,7 @@ export class WebRtcHostEngine {
           action: 'host:poll',
           code: this.code,
           hostSecret: this.hostSecret,
+          hostClockOffsetMs: this.hostClockOffsetMs,
           meta: {
             locked: this.settings.locked,
             guestCount: this.guests.size,
@@ -306,10 +405,13 @@ export class WebRtcHostEngine {
           },
         }),
       });
+      const t1 = Date.now();
       if (res.ok) {
         const data = (await res.json()) as {
+          serverTime?: number;
           messages?: Array<{ guestId: string; kind: string; payload: unknown }>;
         };
+        this.recordServerTimeSample(t0, t1, data.serverTime);
         if (Array.isArray(data.messages)) {
           for (const item of data.messages) {
             await this.handleSignalEnvelope(item);
@@ -319,7 +421,7 @@ export class WebRtcHostEngine {
     } catch {
       // transient poll error; retry on next cycle
     } finally {
-      this.schedulePoll(900);
+      this.schedulePoll(this.hasActiveRelayPeers() ? 550 : 750);
     }
   }
 
@@ -347,14 +449,129 @@ export class WebRtcHostEngine {
     }
   }
 
+  private queueRelayOutbox(guestId: string, payload: ServerMessage): void {
+    this.relayOutbox.push({ guestId, payload });
+    if (this.relayFlushScheduled) return;
+    this.relayFlushScheduled = true;
+    queueMicrotask(() => {
+      this.relayFlushScheduled = false;
+      const batch = this.relayOutbox.splice(0, this.relayOutbox.length);
+      if (batch.length === 0 || this.disposed || !this.code || !this.hostSecret) return;
+      this.relayPushChain = this.relayPushChain
+        .then(async () => {
+          if (this.disposed) return;
+          await fetch('/api/rtc', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              action: 'host:relay_push',
+              code: this.code,
+              hostSecret: this.hostSecret,
+              items: batch,
+            }),
+          });
+        })
+        .catch(() => {});
+    });
+  }
+
+  private queueTrackRelayUpload(trackId: string): void {
+    const now = Date.now();
+    const lastPush = this.relayLastTrackPushAt.get(trackId) || 0;
+    if (now - lastPush < 2500) return;
+
+    const buffer = this.audioFiles.get(trackId);
+    if (!buffer) return;
+
+    this.relayLastTrackPushAt.set(trackId, now);
+    this.relayUploadChain = this.relayUploadChain
+      .then(async () => {
+        if (this.disposed) return;
+        const totalBytes = buffer.byteLength;
+        const totalChunks = Math.max(1, Math.ceil(totalBytes / RELAY_CHUNK_BYTES));
+        for (let i = 0; i < totalChunks; i++) {
+          if (this.disposed) return;
+          const start = i * RELAY_CHUNK_BYTES;
+          const end = Math.min(totalBytes, start + RELAY_CHUNK_BYTES);
+          const slice = buffer.slice(start, end);
+          const dataB64 = arrayBufferToBase64(slice);
+          await fetch('/api/rtc', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              action: 'host:track_chunk',
+              code: this.code,
+              hostSecret: this.hostSecret,
+              trackId,
+              chunkIndex: i,
+              totalChunks,
+              totalBytes,
+              dataB64,
+            }),
+          });
+        }
+      })
+      .catch(() => {});
+  }
+
   private async handleSignalEnvelope(env: {
     guestId: string;
     kind: string;
     payload: unknown;
   }): Promise<void> {
+    if (env.kind === 'relay:track_needed') {
+      const p = env.payload as { trackId?: string };
+      if (p?.trackId) {
+        this.queueTrackRelayUpload(p.trackId);
+      }
+      return;
+    }
+
+    if (env.kind === 'relay:c2s') {
+      let slot = this.peers.get(env.guestId);
+      if (!slot) {
+        slot = {
+          guestId: env.guestId,
+          clientId: null,
+          isRelay: true,
+          lastSeenAt: Date.now(),
+          pc: null,
+          controlDc: null,
+          audioDc: null,
+          pendingIce: [],
+          audioSendChain: Promise.resolve(),
+          incomingUpload: null,
+        };
+        this.peers.set(env.guestId, slot);
+      } else {
+        slot.isRelay = true;
+        slot.lastSeenAt = Date.now();
+        if (slot.pc) {
+          slot.pc.onconnectionstatechange = null;
+          try {
+            slot.pc.close();
+          } catch {
+            // ignore
+          }
+          slot.pc = null;
+          slot.controlDc = null;
+          slot.audioDc = null;
+        }
+      }
+
+      const rawMsg = env.payload as ClientMessage | RelayUploadCompleteMsg;
+      if (rawMsg && rawMsg.type === 'relay:upload_complete') {
+        void this.handleRelayGuestUpload(slot, rawMsg);
+        return;
+      }
+      this.handlePeerControlMessage(slot, rawMsg);
+      return;
+    }
+
     if (env.kind === 'offer') {
       const existing = this.peers.get(env.guestId);
-      if (existing) {
+      if (existing?.pc) {
+        existing.pc.onconnectionstatechange = null;
         try {
           existing.pc.close();
         } catch {
@@ -366,7 +583,9 @@ export class WebRtcHostEngine {
       const pc = new RTCPeerConnection(RTC_CONFIG);
       const slot: PeerSlot = {
         guestId: env.guestId,
-        clientId: null,
+        clientId: existing?.clientId || null,
+        isRelay: false,
+        lastSeenAt: Date.now(),
         pc,
         controlDc: null,
         audioDc: null,
@@ -377,12 +596,13 @@ export class WebRtcHostEngine {
       this.peers.set(env.guestId, slot);
 
       pc.onicecandidate = (e) => {
-        if (e.candidate) {
+        if (e.candidate && !slot.isRelay) {
           void this.sendHostSignal(env.guestId, 'ice', e.candidate.toJSON());
         }
       };
 
       pc.onconnectionstatechange = () => {
+        if (slot.isRelay) return;
         if (
           pc.connectionState === 'failed' ||
           pc.connectionState === 'closed' ||
@@ -390,12 +610,18 @@ export class WebRtcHostEngine {
         ) {
           if (pc.connectionState === 'disconnected') {
             setTimeout(() => {
-              if (pc.connectionState === 'disconnected' || pc.connectionState === 'failed') {
+              if (
+                !slot.isRelay &&
+                (pc.connectionState === 'disconnected' || pc.connectionState === 'failed')
+              ) {
                 this.cleanupPeer(env.guestId);
               }
             }, 4500);
           } else {
-            this.cleanupPeer(env.guestId);
+            // Do not immediately delete if peer hasn't joined yet — it may switch to relay
+            if (slot.clientId) {
+              this.cleanupPeer(env.guestId);
+            }
           }
         }
       };
@@ -413,7 +639,11 @@ export class WebRtcHostEngine {
               // ignore malformed JSON
             }
           };
-          dc.onclose = () => this.cleanupPeer(env.guestId);
+          dc.onclose = () => {
+            if (!slot.isRelay && slot.clientId) {
+              this.cleanupPeer(env.guestId);
+            }
+          };
         } else if (dc.label === 'audio') {
           dc.binaryType = 'arraybuffer';
           slot.audioDc = dc;
@@ -423,14 +653,16 @@ export class WebRtcHostEngine {
         }
       };
 
-      await pc.setRemoteDescription(new RTCSessionDescription(env.payload as RTCSessionDescriptionInit));
+      await pc.setRemoteDescription(
+        new RTCSessionDescription(env.payload as RTCSessionDescriptionInit)
+      );
       for (const cand of slot.pendingIce.splice(0)) {
         await pc.addIceCandidate(new RTCIceCandidate(cand)).catch(() => {});
       }
 
       const answer = await pc.createAnswer();
       await pc.setLocalDescription(answer);
-      await waitForIceGathering(pc, 450);
+      await waitForIceGathering(pc, 700);
 
       await this.sendHostSignal(env.guestId, 'answer', pc.localDescription?.toJSON() || answer);
       return;
@@ -438,7 +670,7 @@ export class WebRtcHostEngine {
 
     if (env.kind === 'ice') {
       const slot = this.peers.get(env.guestId);
-      if (!slot) return;
+      if (!slot || !slot.pc || slot.isRelay) return;
       const cand = env.payload as RTCIceCandidateInit;
       if (slot.pc.remoteDescription) {
         await slot.pc.addIceCandidate(new RTCIceCandidate(cand)).catch(() => {});
@@ -448,14 +680,51 @@ export class WebRtcHostEngine {
     }
   }
 
+  private async handleRelayGuestUpload(
+    slot: PeerSlot,
+    msg: RelayUploadCompleteMsg
+  ): Promise<void> {
+    if (!slot.clientId) return;
+    const guest = this.guests.get(slot.clientId);
+    if (!guest || (!guest.info.isHost && !this.settings.guestsCanAddSongs)) return;
+
+    try {
+      const parts: Uint8Array[] = [];
+      let totalLen = 0;
+      for (let i = 0; i < msg.totalChunks; i++) {
+        const res = await fetch(
+          `/api/rtc?route=upload_chunk&code=${encodeURIComponent(this.code)}&uploadId=${encodeURIComponent(msg.uploadId)}&index=${i}`
+        );
+        if (!res.ok) throw new Error('Failed to fetch relay upload chunk.');
+        const data = (await res.json()) as { dataB64?: string };
+        if (!data.dataB64) throw new Error('Missing chunk data.');
+        const bytes = base64ToUint8Array(data.dataB64);
+        parts.push(bytes);
+        totalLen += bytes.byteLength;
+      }
+      const merged = new Uint8Array(totalLen);
+      let offset = 0;
+      for (const p of parts) {
+        merged.set(p, offset);
+        offset += p.byteLength;
+      }
+      this.addTrackForUser(guest.info.name, msg.meta, merged.buffer);
+    } catch {
+      // ignore failed relay upload
+    }
+  }
+
   private cleanupPeer(peerGuestId: string): void {
     const slot = this.peers.get(peerGuestId);
     if (!slot) return;
     this.peers.delete(peerGuestId);
-    try {
-      slot.pc.close();
-    } catch {
-      // ignore
+    if (slot.pc) {
+      slot.pc.onconnectionstatechange = null;
+      try {
+        slot.pc.close();
+      } catch {
+        // ignore
+      }
     }
     if (slot.clientId && this.guests.has(slot.clientId)) {
       this.guests.delete(slot.clientId);
@@ -464,6 +733,10 @@ export class WebRtcHostEngine {
   }
 
   private sendToPeer(slot: PeerSlot, msg: ServerMessage): void {
+    if (slot.isRelay) {
+      this.queueRelayOutbox(slot.guestId, msg);
+      return;
+    }
     if (!slot.controlDc || slot.controlDc.readyState !== 'open') return;
     try {
       slot.controlDc.send(JSON.stringify(msg));
@@ -473,6 +746,7 @@ export class WebRtcHostEngine {
   }
 
   private handlePeerControlMessage(slot: PeerSlot, msg: ClientMessage): void {
+    slot.lastSeenAt = Date.now();
     if (msg.type === 'sync:ping') {
       const serverReceiveTime = Date.now();
       this.sendToPeer(slot, {
@@ -507,7 +781,7 @@ export class WebRtcHostEngine {
       }
 
       const existingGuest = msg.clientId ? this.guests.get(msg.clientId) : undefined;
-      let clientId = msg.clientId && existingGuest ? msg.clientId : makeUuid();
+      const clientId = msg.clientId && existingGuest ? msg.clientId : makeUuid();
 
       if (existingGuest) {
         existingGuest.peerGuestId = slot.guestId;
@@ -744,6 +1018,19 @@ export class WebRtcHostEngine {
       if (idx === -1) return;
       this.queue.splice(idx, 1);
       this.audioFiles.delete(msg.trackId);
+      this.relayLastTrackPushAt.delete(msg.trackId);
+      if (this.code && this.hostSecret) {
+        void fetch('/api/rtc', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            action: 'host:track_remove',
+            code: this.code,
+            hostSecret: this.hostSecret,
+            trackId: msg.trackId,
+          }),
+        }).catch(() => {});
+      }
       if (this.playback.trackId === msg.trackId) {
         this.clearAdvanceTimer();
         const nextTrack = this.queue[idx] || this.queue[0] || null;
@@ -830,7 +1117,8 @@ export class WebRtcHostEngine {
           type: 'error',
           seq: this.seq++,
           code: 'BAD_REQUEST',
-          message: 'Host transfer is unavailable in serverless peer mode because your device holds the audio stream.',
+          message:
+            'Host transfer is unavailable in serverless peer mode because your device holds the audio stream.',
         });
       } else if (msg.action === 'end_room') {
         this.dispose('Room closed by host.');
@@ -839,7 +1127,9 @@ export class WebRtcHostEngine {
   }
 
   private deduplicateName(baseName: string): string {
-    const existingNames = new Set(Array.from(this.guests.values()).map((g) => g.info.name.toLowerCase()));
+    const existingNames = new Set(
+      Array.from(this.guests.values()).map((g) => g.info.name.toLowerCase())
+    );
     if (!existingNames.has(baseName.toLowerCase())) return baseName;
     let idx = 2;
     while (existingNames.has(`${baseName} (${idx})`.toLowerCase())) idx++;
@@ -992,13 +1282,18 @@ export class WebRtcHostEngine {
     }
   }
 
-  private scheduleAutoAdvance(track: TrackMetadata, startPosSec: number, serverStartTime: number): void {
+  private scheduleAutoAdvance(
+    track: TrackMetadata,
+    startPosSec: number,
+    serverStartTime: number
+  ): void {
     this.clearAdvanceTimer();
     if (!track.durationSec || track.durationSec <= 0) return;
     const remainingMs = Math.max(200, (track.durationSec - startPosSec) * 1000);
     const delay = Math.max(200, serverStartTime - Date.now() + remainingMs);
     this.advanceTimer = setTimeout(() => {
-      if (this.disposed || this.playback.status !== 'playing' || this.playback.trackId !== track.id) return;
+      if (this.disposed || this.playback.status !== 'playing' || this.playback.trackId !== track.id)
+        return;
       if (this.settings.repeat === 'one') {
         this.executePlaybackCommand('play', { trackId: track.id, positionSec: 0, leadTimeMs: 550 });
         return;
@@ -1060,10 +1355,13 @@ export class WebRtcHostEngine {
     this.clearAdvanceTimer();
     for (const slot of this.peers.values()) {
       this.sendToPeer(slot, { type: 'room:closed', seq: this.seq++, reason });
-      try {
-        slot.pc.close();
-      } catch {
-        // ignore
+      if (slot.pc) {
+        slot.pc.onconnectionstatechange = null;
+        try {
+          slot.pc.close();
+        } catch {
+          // ignore
+        }
       }
     }
     this.peers.clear();
@@ -1073,7 +1371,11 @@ export class WebRtcHostEngine {
       void fetch('/api/rtc', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ action: 'host:close', code: this.code, hostSecret: this.hostSecret }),
+        body: JSON.stringify({
+          action: 'host:close',
+          code: this.code,
+          hostSecret: this.hostSecret,
+        }),
       }).catch(() => {});
     }
   }
@@ -1088,10 +1390,17 @@ export class WebRtcGuestTransport {
   private controlDc: RTCDataChannel | null = null;
   private audioDc: RTCDataChannel | null = null;
   private pollTimer: ReturnType<typeof setTimeout> | null = null;
+  private p2pFallbackTimer: ReturnType<typeof setTimeout> | null = null;
+  private iceFlushTimer: ReturnType<typeof setTimeout> | null = null;
+  private pendingIceOut: RTCIceCandidateInit[] = [];
   private disposed = false;
   private outSeq = 1;
   private connectedOnce = false;
+  private welcomed = false;
+  private transportMode: 'webrtc' | 'relay' = 'webrtc';
   private pendingRemoteIce: RTCIceCandidateInit[] = [];
+  private relaySendChain: Promise<void> = Promise.resolve();
+  private consecutivePollNotFound = 0;
 
   private pendingTrackRequests = new Map<
     string,
@@ -1124,6 +1433,119 @@ export class WebRtcGuestTransport {
     this.onConnectionLost = onConnectionLost;
   }
 
+  private flushIceCandidates(): void {
+    if (this.iceFlushTimer) {
+      clearTimeout(this.iceFlushTimer);
+      this.iceFlushTimer = null;
+    }
+    if (this.pendingIceOut.length === 0 || this.disposed || this.transportMode === 'relay') {
+      return;
+    }
+    const candidates = this.pendingIceOut.splice(0, this.pendingIceOut.length);
+    void fetch('/api/rtc', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        action: 'guest:ice',
+        code: this.code,
+        guestId: this.guestId,
+        candidates,
+      }),
+    }).catch(() => {});
+  }
+
+  private detachWebRtc(): void {
+    if (this.p2pFallbackTimer) {
+      clearTimeout(this.p2pFallbackTimer);
+      this.p2pFallbackTimer = null;
+    }
+    if (this.iceFlushTimer) {
+      clearTimeout(this.iceFlushTimer);
+      this.iceFlushTimer = null;
+    }
+    this.pendingIceOut = [];
+    if (this.controlDc) {
+      this.controlDc.onopen = null;
+      this.controlDc.onmessage = null;
+      this.controlDc.onclose = null;
+      this.controlDc = null;
+    }
+    if (this.audioDc) {
+      this.audioDc.onmessage = null;
+      this.audioDc = null;
+    }
+    if (this.pc) {
+      this.pc.onicecandidate = null;
+      this.pc.onconnectionstatechange = null;
+      try {
+        this.pc.close();
+      } catch {
+        // ignore
+      }
+      this.pc = null;
+    }
+  }
+
+  private switchToRelayMode(): void {
+    if (this.disposed || this.transportMode === 'relay') return;
+    this.transportMode = 'relay';
+    this.detachWebRtc();
+
+    const joinMsg: ClientMessage = {
+      type: 'room:join',
+      seq: this.outSeq++,
+      code: this.code,
+      displayName: this.displayName,
+      clientId: this.clientId,
+    };
+
+    void this.sendRelayControl(joinMsg).then((ok) => {
+      if (ok && !this.disposed) {
+        this.connectedOnce = true;
+        this.schedulePoll(200);
+      }
+    });
+  }
+
+  private sendRelayControl(msg: ClientMessage | RelayUploadCompleteMsg): Promise<boolean> {
+    const task = async (): Promise<boolean> => {
+      if (this.disposed) return false;
+      for (let attempt = 0; attempt < 3; attempt++) {
+        if (this.disposed) return false;
+        try {
+          const res = await fetch('/api/rtc', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              action: 'relay:send',
+              code: this.code,
+              guestId: this.guestId,
+              message: msg,
+            }),
+          });
+          if (res.ok) return true;
+          if (res.status === 404 && attempt === 2) {
+            this.onServerMessage({
+              type: 'error',
+              seq: 0,
+              code: 'ROOM_NOT_FOUND',
+              message: `Room "${this.code}" was not found or host is offline.`,
+            });
+            return false;
+          }
+        } catch {
+          // retry
+        }
+        await new Promise((r) => setTimeout(r, 650));
+      }
+      return false;
+    };
+
+    const result = this.relaySendChain.then(task, task);
+    this.relaySendChain = result.then(() => undefined, () => undefined);
+    return result;
+  }
+
   async connect(): Promise<void> {
     const pc = new RTCPeerConnection(RTC_CONFIG);
     this.pc = pc;
@@ -1137,9 +1559,20 @@ export class WebRtcGuestTransport {
     let controlReady = false;
     let joinedSent = false;
     const maybeSendJoin = () => {
-      if (joinedSent || !controlReady || controlDc.readyState !== 'open') return;
+      if (
+        joinedSent ||
+        !controlReady ||
+        controlDc.readyState !== 'open' ||
+        this.transportMode !== 'webrtc'
+      ) {
+        return;
+      }
       joinedSent = true;
       this.connectedOnce = true;
+      if (this.p2pFallbackTimer) {
+        clearTimeout(this.p2pFallbackTimer);
+        this.p2pFallbackTimer = null;
+      }
       this.sendMessage({
         type: 'room:join',
         code: this.code,
@@ -1149,6 +1582,7 @@ export class WebRtcGuestTransport {
     };
 
     controlDc.onopen = () => {
+      if (this.transportMode !== 'webrtc') return;
       controlReady = true;
       if (this.pollTimer) {
         clearTimeout(this.pollTimer);
@@ -1162,6 +1596,7 @@ export class WebRtcGuestTransport {
       try {
         const msg = JSON.parse(evt.data) as ServerMessage;
         if (msg.type === 'room:welcome') {
+          this.welcomed = true;
           this.clientId = msg.clientId;
         }
         this.onServerMessage(msg);
@@ -1171,7 +1606,12 @@ export class WebRtcGuestTransport {
     };
 
     controlDc.onclose = () => {
-      if (!this.disposed) this.onConnectionLost();
+      if (this.disposed || this.transportMode !== 'webrtc') return;
+      if (!this.welcomed) {
+        this.switchToRelayMode();
+      } else {
+        this.onConnectionLost();
+      }
     };
 
     audioDc.onmessage = (evt) => {
@@ -1179,33 +1619,33 @@ export class WebRtcGuestTransport {
     };
 
     pc.onicecandidate = (e) => {
-      if (e.candidate && this.connectedOnce === false && !this.disposed) {
-        void fetch('/api/rtc', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            action: 'guest:ice',
-            code: this.code,
-            guestId: this.guestId,
-            candidate: e.candidate.toJSON(),
-          }),
-        }).catch(() => {});
+      if (e.candidate && this.connectedOnce === false && !this.disposed && this.transportMode === 'webrtc') {
+        this.pendingIceOut.push(e.candidate.toJSON());
+        if (!this.iceFlushTimer) {
+          this.iceFlushTimer = setTimeout(() => this.flushIceCandidates(), 300);
+        }
       }
     };
 
     pc.onconnectionstatechange = () => {
+      if (this.disposed || this.transportMode !== 'webrtc') return;
       if (pc.connectionState === 'failed' || pc.connectionState === 'closed') {
-        if (!this.disposed) this.onConnectionLost();
+        if (!this.welcomed) {
+          // NAT/cellular CGNAT blocked P2P — seamlessly switch to Vercel HTTP Relay!
+          this.switchToRelayMode();
+        } else {
+          this.onConnectionLost();
+        }
       }
     };
 
     const offer = await pc.createOffer();
     await pc.setLocalDescription(offer);
-    await waitForIceGathering(pc, 600);
+    await waitForIceGathering(pc, 1100);
 
-    // Retry offer up to 3 times on 404 in case host heartbeat just re-registered after cold start
+    // Retry offer up to 4 times on 404 in case host heartbeat just re-registered after cold start
     let offerAccepted = false;
-    for (let attempt = 0; attempt < 3; attempt++) {
+    for (let attempt = 0; attempt < 4; attempt++) {
       if (this.disposed) return;
       const res = await fetch('/api/rtc', {
         method: 'POST',
@@ -1235,8 +1675,8 @@ export class WebRtcGuestTransport {
         });
         return;
       }
-      if (attempt < 2) {
-        await new Promise((r) => setTimeout(r, 950));
+      if (attempt < 3) {
+        await new Promise((r) => setTimeout(r, 750));
       } else {
         this.onServerMessage({
           type: 'error',
@@ -1249,18 +1689,26 @@ export class WebRtcGuestTransport {
     }
 
     if (offerAccepted && !this.disposed) {
-      this.schedulePoll(350);
+      // Automatically fall back to Vercel HTTP Relay if P2P ICE takes > 3.8s
+      this.p2pFallbackTimer = setTimeout(() => {
+        if (!this.disposed && !this.welcomed && this.transportMode === 'webrtc') {
+          this.switchToRelayMode();
+        }
+      }, 3800);
+      this.schedulePoll(250);
     }
   }
 
-  private schedulePoll(delayMs = 550): void {
-    if (this.disposed || this.connectedOnce) return;
+  private schedulePoll(delayMs = 450): void {
+    if (this.disposed) return;
+    if (this.transportMode === 'webrtc' && this.connectedOnce) return;
     if (this.pollTimer) clearTimeout(this.pollTimer);
     this.pollTimer = setTimeout(() => void this.pollSignals(), delayMs);
   }
 
   private async pollSignals(): Promise<void> {
-    if (this.disposed || this.connectedOnce) return;
+    if (this.disposed) return;
+    if (this.transportMode === 'webrtc' && this.connectedOnce) return;
     try {
       const res = await fetch('/api/rtc', {
         method: 'POST',
@@ -1271,33 +1719,54 @@ export class WebRtcGuestTransport {
           guestId: this.guestId,
         }),
       });
-      if (res.ok && this.pc) {
+      if (res.status === 404 && this.transportMode === 'relay') {
+        this.consecutivePollNotFound++;
+        if (this.consecutivePollNotFound >= 4) {
+          this.onServerMessage({
+            type: 'room:closed',
+            seq: 0,
+            reason: `Room "${this.code}" ended or host went offline.`,
+          });
+          this.dispose();
+          return;
+        }
+      } else if (res.ok) {
+        this.consecutivePollNotFound = 0;
         const data = (await res.json()) as {
           messages?: Array<{ kind: string; payload: unknown }>;
         };
         if (Array.isArray(data.messages)) {
           for (const msg of data.messages) {
-            if (msg.kind === 'answer') {
-              await this.pc.setRemoteDescription(
-                new RTCSessionDescription(msg.payload as RTCSessionDescriptionInit)
-              );
-              for (const cand of this.pendingRemoteIce.splice(0)) {
-                await this.pc.addIceCandidate(new RTCIceCandidate(cand)).catch(() => {});
+            if (msg.kind === 'relay:s2c') {
+              const serverMsg = msg.payload as ServerMessage;
+              if (serverMsg.type === 'room:welcome') {
+                this.welcomed = true;
+                this.clientId = serverMsg.clientId;
               }
-            } else if (msg.kind === 'ice') {
-              const cand = msg.payload as RTCIceCandidateInit;
-              if (this.pc.remoteDescription) {
-                await this.pc.addIceCandidate(new RTCIceCandidate(cand)).catch(() => {});
-              } else {
-                this.pendingRemoteIce.push(cand);
+              this.onServerMessage(serverMsg);
+            } else if (this.pc && this.transportMode === 'webrtc') {
+              if (msg.kind === 'answer') {
+                await this.pc.setRemoteDescription(
+                  new RTCSessionDescription(msg.payload as RTCSessionDescriptionInit)
+                );
+                for (const cand of this.pendingRemoteIce.splice(0)) {
+                  await this.pc.addIceCandidate(new RTCIceCandidate(cand)).catch(() => {});
+                }
+              } else if (msg.kind === 'ice') {
+                const cand = msg.payload as RTCIceCandidateInit;
+                if (this.pc.remoteDescription) {
+                  await this.pc.addIceCandidate(new RTCIceCandidate(cand)).catch(() => {});
+                } else {
+                  this.pendingRemoteIce.push(cand);
+                }
+              } else if (msg.kind === 'error') {
+                this.onServerMessage({
+                  type: 'error',
+                  seq: 0,
+                  code: 'ROOM_NOT_FOUND',
+                  message: String(msg.payload || 'Connection rejected by host.'),
+                });
               }
-            } else if (msg.kind === 'error') {
-              this.onServerMessage({
-                type: 'error',
-                seq: 0,
-                code: 'ROOM_NOT_FOUND',
-                message: String(msg.payload || 'Connection rejected by host.'),
-              });
             }
           }
         }
@@ -1305,7 +1774,7 @@ export class WebRtcGuestTransport {
     } catch {
       // retry next poll
     } finally {
-      this.schedulePoll(550);
+      this.schedulePoll(this.transportMode === 'relay' ? (this.welcomed ? 500 : 300) : 450);
     }
   }
 
@@ -1341,13 +1810,116 @@ export class WebRtcGuestTransport {
   }
 
   sendMessage(payload: ClientMessagePayload): boolean {
+    if (this.transportMode === 'relay') {
+      const seq = this.outSeq++;
+      if (payload.type === 'sync:ping') {
+        void fetch('/api/rtc', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            action: 'relay:ping',
+            code: this.code,
+            seq,
+            probeId: payload.probeId,
+            clientSendTime: payload.clientSendTime,
+          }),
+        })
+          .then(async (res) => {
+            if (!res.ok || this.disposed) return;
+            const data = (await res.json()) as { ok?: boolean; pong?: ServerMessage };
+            if (data.ok && data.pong) {
+              this.onServerMessage(data.pong);
+            }
+          })
+          .catch(() => {});
+        return true;
+      }
+
+      void this.sendRelayControl({ ...payload, seq });
+      return true;
+    }
+
     if (!this.controlDc || this.controlDc.readyState !== 'open') return false;
     this.controlDc.send(JSON.stringify({ ...payload, seq: this.outSeq++ }));
     return true;
   }
 
+  private async fetchTrackBufferViaRelay(
+    track: TrackMetadata,
+    onProgress: (pct: number) => void
+  ): Promise<ArrayBuffer> {
+    let totalChunks = 0;
+    const deadline = Date.now() + 60_000;
+
+    while (!this.disposed && Date.now() < deadline) {
+      const statusRes = await fetch('/api/rtc', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          action: 'relay:track_status',
+          code: this.code,
+          guestId: this.guestId,
+          trackId: track.id,
+          requestIfMissing: true,
+        }),
+      });
+      if (!statusRes.ok) {
+        throw new Error('Could not reach host track relay.');
+      }
+      const status = (await statusRes.json()) as {
+        ready?: boolean;
+        totalChunks?: number;
+        uploadedChunks?: number;
+      };
+      if (status.ready && status.totalChunks && status.totalChunks > 0) {
+        totalChunks = status.totalChunks;
+        break;
+      }
+      if (status.totalChunks && status.totalChunks > 0 && status.uploadedChunks) {
+        const prepPct = Math.min(20, Math.round((status.uploadedChunks / status.totalChunks) * 20));
+        onProgress(prepPct);
+      }
+      await new Promise((r) => setTimeout(r, 350));
+    }
+
+    if (this.disposed) throw new Error('Disconnected.');
+    if (totalChunks <= 0) throw new Error('Timed out waiting for host audio stream.');
+
+    const parts: Uint8Array[] = [];
+    let totalLen = 0;
+    for (let i = 0; i < totalChunks; i++) {
+      if (this.disposed) throw new Error('Disconnected.');
+      const chunkRes = await fetch(
+        `/api/rtc?route=chunk&code=${encodeURIComponent(this.code)}&trackId=${encodeURIComponent(track.id)}&index=${i}`
+      );
+      if (!chunkRes.ok) {
+        throw new Error(`Failed to download audio chunk ${i + 1}/${totalChunks}.`);
+      }
+      const chunkData = (await chunkRes.json()) as { dataB64?: string };
+      if (!chunkData.dataB64) {
+        throw new Error('Empty audio chunk received.');
+      }
+      const bytes = base64ToUint8Array(chunkData.dataB64);
+      parts.push(bytes);
+      totalLen += bytes.byteLength;
+      onProgress(Math.min(99, Math.round(((i + 1) / totalChunks) * 99)));
+    }
+
+    const merged = new Uint8Array(totalLen);
+    let offset = 0;
+    for (const p of parts) {
+      merged.set(p, offset);
+      offset += p.byteLength;
+    }
+    onProgress(100);
+    return merged.buffer;
+  }
+
   fetchTrackBuffer(track: TrackMetadata, onProgress: (pct: number) => void): Promise<ArrayBuffer> {
     const run = async (): Promise<ArrayBuffer> => {
+      if (this.transportMode === 'relay') {
+        return await this.fetchTrackBufferViaRelay(track, onProgress);
+      }
       const dc = await this.waitForAudioChannel();
       return await new Promise<ArrayBuffer>((resolve, reject) => {
         this.pendingTrackRequests.set(track.id, {
@@ -1371,6 +1943,40 @@ export class WebRtcGuestTransport {
     meta: Omit<TrackMetadata, 'id' | 'addedBy' | 'addedAt' | 'downloadUrl'>,
     buffer: ArrayBuffer
   ): Promise<void> {
+    if (this.transportMode === 'relay') {
+      const uploadId = makeUuid();
+      const totalBytes = buffer.byteLength;
+      const totalChunks = Math.max(1, Math.ceil(totalBytes / RELAY_CHUNK_BYTES));
+      for (let i = 0; i < totalChunks; i++) {
+        const slice = buffer.slice(
+          i * RELAY_CHUNK_BYTES,
+          Math.min(totalBytes, (i + 1) * RELAY_CHUNK_BYTES)
+        );
+        const res = await fetch('/api/rtc', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            action: 'relay:upload_chunk',
+            code: this.code,
+            uploadId,
+            chunkIndex: i,
+            totalChunks,
+            dataB64: arrayBufferToBase64(slice),
+          }),
+        });
+        if (!res.ok) throw new Error('Failed to upload track chunk via relay.');
+      }
+      const ok = await this.sendRelayControl({
+        type: 'relay:upload_complete',
+        seq: this.outSeq++,
+        uploadId,
+        totalChunks,
+        meta,
+      });
+      if (!ok) throw new Error('Could not complete track upload.');
+      return;
+    }
+
     const dc = await this.waitForAudioChannel();
     await sendChunkedArrayBuffer(
       dc,
@@ -1433,11 +2039,6 @@ export class WebRtcGuestTransport {
       req.reject(new Error('Disconnected from host.'));
     }
     this.pendingTrackRequests.clear();
-    try {
-      this.pc?.close();
-    } catch {
-      // ignore
-    }
-    this.pc = null;
+    this.detachWebRtc();
   }
 }

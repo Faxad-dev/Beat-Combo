@@ -424,7 +424,7 @@ export function useSyncBeatRoom() {
             return;
           }
           const attempt = reconnectAttemptRef.current++;
-          if (!roomRef.current || attempt >= 3) {
+          if (attempt >= 3) {
             intentLeaveRef.current = true;
             sessionRef.current = null;
             rtcGuestRef.current?.dispose();
@@ -433,7 +433,8 @@ export function useSyncBeatRoom() {
             setConnectionState('idle');
             setError({
               code: 'RTC_DISCONNECTED',
-              message: 'Lost peer connection to the host device. Check that the host room is still open.',
+              message:
+                'Could not reach the host room. Make sure the host tab is still open and try joining again.',
             });
             return;
           }
